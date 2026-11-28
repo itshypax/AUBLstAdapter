@@ -29,8 +29,13 @@ pub const GOOD_TEXT: Color32 = Color32::from_rgb(98, 217, 173);
 pub const WARN_TEXT: Color32 = Color32::from_rgb(255, 195, 107);
 pub const BAD_TEXT: Color32 = Color32::from_rgb(255, 133, 128);
 pub const DANGER_FILL: Color32 = Color32::from_rgb(128, 45, 41);
-// "Spiel starten" in the bottom bar, apart from the light primary buttons of the tabs.
-pub const LAUNCH: Color32 = Color32::from_rgb(38, 99, 204);
+// The hub's launcher look: dark title and bottom bar, red for the active tab and the
+// wordmark, blue for "Spiel starten", panels that let the picture through.
+pub const CHROME: Color32 = Color32::from_rgb(12, 13, 14);
+pub const ACCENT: Color32 = Color32::from_rgb(214, 56, 46);
+pub const LAUNCH: Color32 = Color32::from_rgb(26, 115, 232);
+pub const GLASS: Color32 = Color32::from_rgba_premultiplied(11, 12, 14, 217);
+pub const GLASS_EDGE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 pub const WARN_FILL: Color32 = Color32::from_rgb(144, 96, 36);
 pub const WARN_BG: Color32 = Color32::from_rgb(36, 30, 22);
 pub const BAD_BG: Color32 = Color32::from_rgb(40, 22, 22);

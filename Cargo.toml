@@ -4,7 +4,7 @@ version = "1.6.1"
 edition = "2024"
 
 [[bin]]
-name = "AUBLstAdapter"
+name = "AUBLstHub"
 path = "src/main.rs"
 
 [dependencies]

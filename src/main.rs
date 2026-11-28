@@ -24,12 +24,12 @@ use theme::{icon, with_icon};
 const REG_KEY: &str = r"Software\EMLst";
 const REG_GAME_DIR: &str = "SelectedFolderPath";
 const REG_CONFIG: &str = "SelectedConfigPath";
-const REG_STATUS_OPEN: &str = "StatusOpen";
-const REG_LOG_OPEN: &str = "LogOpen";
 const DEFAULT_GAME_DIR: &str = r"C:\Program Files\sixteentons entertainment\Emergency4";
 const DEFAULT_SYNC_FILE: &str = "input.txt";
 const BIG_BUTTON: Vec2 = vec2(150.0, 40.0);
 const LOGO: &[u8] = include_bytes!("../assets/aublst.png");
+// The submod's multiplayer loading screen (UI/Game/Loading/bg_multiplayer.dds).
+const BACKGROUND: &[u8] = include_bytes!("../assets/background.png");
 const EM4P: &str = "https://github.com/annabelsandford/em4_mem_patch";
 
 struct Config {
@@ -107,12 +107,11 @@ struct AdapterApp {
     sync: Arc<Mutex<bool>>,
     game_running: bool,
     game_checked: Option<Instant>,
-    status_open: bool,
-    log_open: bool,
     show_game_log: bool,
     follow_log: bool,
     copied: Option<(&'static str, Instant)>,
     logo: Option<egui::TextureHandle>,
+    background: Option<egui::TextureHandle>,
     update: Arc<Mutex<Option<update::Ready>>>,
     update_waiting: bool,
     // The hub always opens on the dispatch tab: running a round is what it's for.
@@ -125,10 +124,13 @@ struct AdapterApp {
 
 impl AdapterApp {
     fn new(ctx: &egui::Context) -> Self {
-        let logo = eframe::icon_data::from_png_bytes(LOGO).ok().map(|icon| {
-            let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
-            ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
-        });
+        let texture = |name: &str, png: &[u8]| {
+            eframe::icon_data::from_png_bytes(png).ok().map(|icon| {
+                let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+                ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+            })
+        };
+        let (logo, background) = (texture("logo", LOGO), texture("background", BACKGROUND));
         let mut app = AdapterApp {
             pin: String::new(),
             token: String::new(),
@@ -148,12 +150,11 @@ impl AdapterApp {
             sync: Arc::new(Mutex::new(false)),
             game_running: false,
             game_checked: None,
-            status_open: read_setting(REG_STATUS_OPEN, "0") == "1",
-            log_open: read_setting(REG_LOG_OPEN, "0") == "1",
             show_game_log: false,
             follow_log: true,
             copied: None,
             logo,
+            background,
             update: Arc::new(Mutex::new(None)),
             update_waiting: false,
             tab: Tab::Dispatch,
@@ -431,20 +432,38 @@ impl AdapterApp {
             (if rows.iter().all(|r| r.0 == theme::GOOD) { theme::GOOD_TEXT } else { theme::WARN_TEXT }, "Verbunden")
         };
         let wifi = if color == theme::GOOD_TEXT { icon::WIFI } else { icon::WIFI_OFF };
+        let bar = ui.max_rect();
         ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
+            ui.set_min_height(bar.height());
             if let Some(logo) = &self.logo {
-                ui.add(egui::Image::from_texture((logo.id(), vec2(22.0, 22.0))).corner_radius(4));
+                ui.add(egui::Image::from_texture((logo.id(), vec2(20.0, 20.0))).corner_radius(4));
             }
-            ui.add(egui::Label::new(RichText::new("AUBLst").size(16.0).family(theme::semibold()).color(theme::STRONG)).selectable(false));
-            ui.add_space(14.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let mark = |text: &str, color: Color32| {
+                    egui::Label::new(RichText::new(text).size(17.0).family(theme::semibold()).italics().color(color)).selectable(false)
+                };
+                ui.add(mark("AUB", theme::STRONG));
+                ui.add(mark("LST", theme::ACCENT));
+            });
+            ui.add_space(24.0);
             for (tab, label) in [(Tab::Dispatch, "Leitstelle"), (Tab::Submod, "Submod"), (Tab::Game, "Spiel")] {
-                ui.selectable_value(&mut self.tab, tab, RichText::new(label).size(14.0));
+                let on = self.tab == tab;
+                let text = RichText::new(label).size(14.0).color(if on { theme::STRONG } else { theme::DIM });
+                let tab_label = ui.add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false));
+                let underline = if on { Some(theme::ACCENT) } else { tab_label.hovered().then_some(theme::BORDER) };
+                if let Some(color) = underline {
+                    ui.painter().hline(tab_label.rect.x_range().expand(6.0), bar.bottom() - 1.0, Stroke::new(2.0, color));
+                }
+                if tab_label.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.tab = tab;
+                }
+                ui.add_space(18.0);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let bar_button = |ui: &mut Ui, glyph: &str, hover: &str| {
-                    ui.add(egui::Button::new(RichText::new(glyph).size(15.0)).frame_when_inactive(false).min_size(vec2(34.0, 28.0)))
+                    ui.add(egui::Button::new(RichText::new(glyph).size(15.0)).frame_when_inactive(false).min_size(vec2(36.0, 30.0)))
                         .on_hover_text(hover)
                         .clicked()
                 };
@@ -454,7 +473,7 @@ impl AdapterApp {
                 if bar_button(ui, icon::MINIMIZE, "Minimieren") {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new(text).size(12.0).color(color));
                 ui.label(RichText::new(wifi).size(14.0).color(color));
@@ -464,22 +483,25 @@ impl AdapterApp {
 
     /// The same on every tab, like a launcher's: the game starts from here.
     fn bottom_bar(&mut self, ui: &mut Ui) {
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(theme::HINT));
+        let bar = ui.max_rect();
+        ui.horizontal(|ui| {
+            ui.set_min_height(BIG_BUTTON.y);
+            let folder = ui.add_enabled(Path::new(&self.game_dir).is_dir(), egui::Button::new(with_icon(icon::FOLDER, "Spielordner")));
+            if folder.on_hover_text("Im Explorer öffnen").clicked() {
+                shell_open(&self.game_dir);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running;
-                let hover = if self.game_running { "Das Spiel läuft schon" } else { "Erst Spielordner und Config wählen" };
-                let label = RichText::new(with_icon(icon::PLAY, "Spiel starten")).size(15.0).color(theme::STRONG);
-                let button = egui::Button::new(label).fill(theme::LAUNCH).min_size(BIG_BUTTON);
-                if ui.add_enabled(can_start, button).on_disabled_hover_text(hover).clicked() {
-                    self.run_game();
-                }
-                let folder = ui.add_enabled(Path::new(&self.game_dir).is_dir(), egui::Button::new(with_icon(icon::FOLDER, "Spielordner")));
-                if folder.on_hover_text("Im Explorer öffnen").clicked() {
-                    shell_open(&self.game_dir);
-                }
+                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.5).color(theme::HINT));
             });
         });
+        let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running;
+        let hover = if self.game_running { "Das Spiel läuft schon" } else { "Erst Spielordner und Config wählen" };
+        let label = RichText::new(with_icon(icon::PLAY, "Spiel starten")).size(16.0).family(theme::semibold()).color(theme::STRONG);
+        let button = egui::Button::new(label).fill(theme::LAUNCH).corner_radius(5);
+        let start = egui::Rect::from_center_size(bar.center(), vec2(210.0, BIG_BUTTON.y));
+        if ui.add_enabled_ui(can_start, |ui| ui.put(start, button).on_disabled_hover_text(hover).clicked()).inner {
+            self.run_game();
+        }
     }
 
     /// Without folder and config there is no code; the dispatch tab says where to fix that.
@@ -769,41 +791,36 @@ impl AdapterApp {
     }
 
     fn status(&mut self, ui: &mut Ui, rows: &[StatusRow; 4]) {
-        // Folded, only the most pressing problem in a few words; the details are one click away.
+        // The most pressing problem in a few words, then every row.
         let worst = rows.iter().find(|r| r.0 == theme::BAD).or_else(|| rows.iter().find(|r| r.0 != theme::GOOD));
         let (color, summary) = match worst {
             _ if self.session.is_none() => (theme::OFF, "Nicht verbunden"),
             Some(&(color, _, _, short)) => (if color == theme::BAD { theme::BAD } else { theme::WARN }, short),
             None => (theme::GOOD, "Alles läuft"),
         };
-        let toggled = fold_header(ui, self.status_open, |ui| {
+        ui.horizontal(|ui| {
             dot(ui, color);
-            ui.add(egui::Label::new(summary).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(summary).size(14.5).color(theme::STRONG)).truncate().selectable(false));
         });
-        if toggled {
-            self.status_open = !self.status_open;
-            write_setting(REG_STATUS_OPEN, if self.status_open { "1" } else { "0" });
-        }
-        if self.status_open {
-            // Fixed columns: a frame only knows its width after drawing, so a wrapping row can't break before it.
-            for pair in rows.chunks(2) {
-                ui.columns(2, |cols| {
-                    for (ui, (color, key, value, _)) in cols.iter_mut().zip(pair) {
-                        egui::Frame::new()
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(12)
-                            .inner_margin(Margin::symmetric(9, 3))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    dot(ui, *color);
-                                    ui.label(RichText::new(*key).color(theme::DIM));
-                                    ui.add(egui::Label::new(value).truncate()).on_hover_text(value);
-                                });
+        // Fixed columns: a frame only knows its width after drawing, so a wrapping row can't break before it.
+        for pair in rows.chunks(2) {
+            ui.columns(2, |cols| {
+                for (ui, (color, key, value, _)) in cols.iter_mut().zip(pair) {
+                    egui::Frame::new()
+                        .fill(theme::FIELD)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(12)
+                        .inner_margin(Margin::symmetric(9, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                dot(ui, *color);
+                                ui.label(RichText::new(*key).color(theme::DIM));
+                                ui.add(egui::Label::new(value).truncate()).on_hover_text(value);
                             });
-                    }
-                });
-            }
+                        });
+                }
+            });
         }
     }
 
@@ -815,34 +832,18 @@ impl AdapterApp {
             Level::Bad => (icon::BAD, theme::BAD),
         };
         // (shown, colour, copied)
-        let (last, lines) = {
+        let lines: Vec<(String, Color32, String)> = {
             let sh = self.shared.lock().unwrap();
             let entry = |e: &adapter::Entry| {
                 let (icon, color) = style(e.level);
                 (format!("{}  {icon}  {}", e.time, e.text), color, format!("{} {}", e.time, e.text))
             };
-            let last = sh.log.back().map(entry);
-            let lines: Vec<(String, Color32, String)> = if !self.log_open {
-                Vec::new()
-            } else if self.show_game_log {
+            if self.show_game_log {
                 sh.game_log.iter().map(|l| (l.clone(), theme::DIM, l.clone())).collect()
             } else {
                 sh.log.iter().map(entry).collect()
-            };
-            (last, lines)
+            }
         };
-
-        let toggled = fold_header(ui, self.log_open, |ui| {
-            let (text, color) = last.map_or(("Noch keine Einträge".into(), theme::DIM), |(t, c, _)| (t, c));
-            ui.add(egui::Label::new(RichText::new(text).color(color)).truncate().selectable(false));
-        });
-        if toggled {
-            self.log_open = !self.log_open;
-            write_setting(REG_LOG_OPEN, if self.log_open { "1" } else { "0" });
-        }
-        if !self.log_open {
-            return;
-        }
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.show_game_log, false, "Adapter");
             ui.selectable_value(&mut self.show_game_log, true, "Spiel-Log");
@@ -860,6 +861,10 @@ impl AdapterApp {
             .corner_radius(4)
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
+                if lines.is_empty() {
+                    ui.centered_and_justified(|ui| ui.label(RichText::new("Noch keine Einträge").color(theme::HINT)));
+                    return;
+                }
                 egui::ScrollArea::both()
                     .auto_shrink(false)
                     .stick_to_bottom(self.follow_log)
@@ -873,29 +878,49 @@ impl AdapterApp {
     }
 }
 
-/// A section of the window: a card with a small heading.
+/// The submod's picture behind every tab, filling the panel like a launcher's: cut rather
+/// than stretched, the bottom kept (bridge and tram), shaded so the panels stay readable.
+fn backdrop(ui: &Ui, bg: &egui::TextureHandle) {
+    let rect = ui.max_rect();
+    let (picture, window) = (bg.aspect_ratio(), rect.aspect_ratio());
+    let uv = if window > picture {
+        egui::Rect::from_x_y_ranges(0.0..=1.0, 1.0 - picture / window..=1.0)
+    } else {
+        let visible = window / picture;
+        egui::Rect::from_x_y_ranges((1.0 - visible) / 2.0..=(1.0 + visible) / 2.0, 0.0..=1.0)
+    };
+    let painter = ui.painter();
+    painter.image(bg.id(), rect, uv, Color32::WHITE);
+    let mut shade = egui::Mesh::default();
+    let (top, bottom) = (theme::BG.gamma_multiply(0.8), theme::BG.gamma_multiply(0.4));
+    for (pos, color) in [(rect.left_top(), top), (rect.right_top(), top), (rect.right_bottom(), bottom), (rect.left_bottom(), bottom)] {
+        shade.colored_vertex(pos, color);
+    }
+    shade.add_triangle(0, 1, 2);
+    shade.add_triangle(0, 2, 3);
+    painter.add(shade);
+}
+
+/// Left and right column of `rect` with a gap between, `share` of the width on the left.
+fn columns(rect: egui::Rect, share: f32) -> (egui::Rect, egui::Rect) {
+    const GAP: f32 = 14.0;
+    let split = rect.left() + (rect.width() - GAP) * share;
+    (rect.with_max_x(split), rect.with_min_x(split + GAP))
+}
+
+/// A see-through panel over the picture, with a small heading.
 fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(theme::CARD)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(8)
-        .inner_margin(Margin::same(10))
+        .fill(theme::GLASS)
+        .stroke(Stroke::new(1.0, theme::GLASS_EDGE))
+        .corner_radius(6)
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 9.0;
             ui.label(RichText::new(title.to_uppercase()).size(11.0).family(theme::semibold()).color(theme::DIM));
             add(ui);
         });
-}
-
-/// A quiet header line that opens and closes the section below it. True when clicked.
-fn fold_header(ui: &mut Ui, open: bool, add: impl FnOnce(&mut Ui)) -> bool {
-    let row = ui.horizontal(|ui| {
-        let (_, response) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
-        egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &response);
-        add(ui);
-    });
-    row.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// One box per character. `filled` paints them in the connected green.
@@ -994,28 +1019,44 @@ impl eframe::App for AdapterApp {
         let rows = self.status_rows();
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
         ui.spacing_mut().button_padding = vec2(10.0, 5.0);
-        let bar = |m: Margin| egui::Frame::new().fill(theme::CARD).inner_margin(m);
-        egui::Panel::top("title").frame(bar(Margin { left: 12, right: 6, top: 5, bottom: 5 })).show(ui, |ui| self.title_bar(ui, &rows));
-        egui::Panel::bottom("bar").frame(bar(Margin::symmetric(12, 10))).show(ui, |ui| self.bottom_bar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12))).show(ui, |ui| {
+        let bar = |m: Margin| egui::Frame::new().fill(theme::CHROME).inner_margin(m);
+        egui::Panel::top("title")
+            .frame(bar(Margin { left: 14, right: 6, top: 0, bottom: 0 }))
+            .exact_size(44.0)
+            .show(ui, |ui| self.title_bar(ui, &rows));
+        egui::Panel::bottom("bar").frame(bar(Margin::symmetric(14, 10))).show(ui, |ui| self.bottom_bar(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
+            if let Some(bg) = &self.background {
+                backdrop(ui, bg);
+            }
+            let share = if self.tab == Tab::Game { 0.5 } else { 0.46 };
+            let (left, right) = columns(ui.max_rect().shrink(18.0), share);
+            let in_rect = |rect| egui::UiBuilder::new().max_rect(rect);
             match self.tab {
                 Tab::Dispatch => {
-                    card(ui, "Verbindung", |ui| {
-                        self.setup_hint(ui);
-                        self.connection(ui);
+                    ui.scope_builder(in_rect(left), |ui| {
+                        card(ui, "Verbindung", |ui| {
+                            self.setup_hint(ui);
+                            self.connection(ui);
+                        });
+                        card(ui, "Status", |ui| self.status(ui, &rows));
                     });
-                    card(ui, "Status und Log", |ui| {
-                        self.status(ui, &rows);
-                        ui.separator();
-                        self.log(ui);
-                    });
+                    ui.scope_builder(in_rect(right), |ui| card(ui, "Log", |ui| self.log(ui)));
                 }
-                Tab::Submod => card(ui, "Mod", |ui| self.submod(ui)),
+                Tab::Submod => {
+                    ui.scope_builder(in_rect(left), |ui| card(ui, "Mod", |ui| self.submod(ui)));
+                }
                 Tab::Game => {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        card(ui, "Ordner und Config", |ui| self.paths(ui));
-                        card(ui, "Grafik und Ton (em4.cfg)", |ui| self.game_settings(ui));
-                        card(ui, "Speicher-Patch", |ui| self.mem_patch(ui));
+                    ui.scope_builder(in_rect(left), |ui| {
+                        egui::ScrollArea::vertical().id_salt("game_left").show(ui, |ui| {
+                            card(ui, "Ordner und Config", |ui| self.paths(ui));
+                            card(ui, "Speicher-Patch", |ui| self.mem_patch(ui));
+                        });
+                    });
+                    ui.scope_builder(in_rect(right), |ui| {
+                        egui::ScrollArea::vertical().id_salt("game_right").show(ui, |ui| {
+                            card(ui, "Grafik und Ton (em4.cfg)", |ui| self.game_settings(ui));
+                        });
                     });
                 }
             }
@@ -1046,8 +1087,8 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AUBLst Hub")
         .with_decorations(false)
-        .with_inner_size([640.0, 720.0])
-        .with_min_inner_size([520.0, 520.0]);
+        .with_inner_size([960.0, 600.0])
+        .with_min_inner_size([820.0, 520.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO) {
         viewport = viewport.with_icon(icon);
     }
