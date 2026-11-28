@@ -20,6 +20,34 @@ pub fn game_exe(dir: &Path) -> Option<PathBuf> {
     GAME_EXES.iter().map(|name| dir.join(name)).find(|exe| exe.is_file())
 }
 
+/// What the exe's PE header says about the 4 GB patch.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ExeInfo {
+    /// LARGE_ADDRESS_AWARE: the 32-bit game may use 4 GB instead of 2.
+    pub large_address: bool,
+    /// Steam's DRM wrapper (a `.bind` section); patched exes come without it.
+    pub steam_drm: bool,
+}
+
+pub fn exe_info(exe: &Path) -> Option<ExeInfo> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    fs::File::open(exe).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    pe_info(&head)
+}
+
+fn pe_info(b: &[u8]) -> Option<ExeInfo> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize);
+    let pe = u16_at(0x3C)? | u16_at(0x3E)? << 16;
+    if b.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let (sections, optional) = (u16_at(pe + 6)?, u16_at(pe + 20)?);
+    let table = pe + 24 + optional;
+    let steam_drm = (0..sections).any(|i| b.get(table + i * 40..table + i * 40 + 8) == Some(b".bind\0\0\0"));
+    Some(ExeInfo { large_address: u16_at(pe + 22)? & 0x20 != 0, steam_drm })
+}
+
 pub fn is_game_dir(dir: &Path) -> bool {
     game_exe(dir).is_some()
 }
@@ -117,6 +145,23 @@ fn library_paths(vdf: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_4gb_flag_and_steam_wrapper_come_from_the_pe_header() {
+        let mut b = vec![0u8; 0x200];
+        b[0x3C] = 0x80;
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x86] = 2; // sections
+        b[0x94] = 0xE0; // optional header size
+        let table = 0x80 + 24 + 0xE0;
+        b[table..table + 5].copy_from_slice(b".text");
+        b[table + 40..table + 45].copy_from_slice(b".bind");
+        assert_eq!(pe_info(&b), Some(ExeInfo { large_address: false, steam_drm: true }));
+        b[0x96] = 0x22;
+        b[table + 40..table + 45].copy_from_slice(b".data");
+        assert_eq!(pe_info(&b), Some(ExeInfo { large_address: true, steam_drm: false }));
+        assert_eq!(pe_info(b"MZ"), None);
+    }
 
     #[test]
     fn steam_libraries_come_from_the_path_lines() {

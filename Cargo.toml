@@ -4,16 +4,17 @@ version = "1.6.1"
 edition = "2024"
 
 [[bin]]
-name = "AUBLstAdapter"
+name = "AUBLstHub"
 path = "src/main.rs"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
 rfd = "0.18.0"
+ring = "0.17.14"
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
 ureq = { version = "3.5.1", features = ["json"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56.0"
 
 [build-dependencies]

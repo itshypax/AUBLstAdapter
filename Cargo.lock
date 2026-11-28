@@ -376,6 +376,7 @@ dependencies = [
  "chrono",
  "eframe",
  "rfd",
+ "ring",
  "serde_json",
  "ureq",
  "windows-sys 0.61.2",

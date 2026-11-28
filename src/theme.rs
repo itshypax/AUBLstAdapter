@@ -29,6 +29,13 @@ pub const GOOD_TEXT: Color32 = Color32::from_rgb(98, 217, 173);
 pub const WARN_TEXT: Color32 = Color32::from_rgb(255, 195, 107);
 pub const BAD_TEXT: Color32 = Color32::from_rgb(255, 133, 128);
 pub const DANGER_FILL: Color32 = Color32::from_rgb(128, 45, 41);
+// The hub's launcher look: dark title and bottom bar, red for the active tab and the
+// wordmark, blue for "Spiel starten", panels that let the picture through.
+pub const CHROME: Color32 = Color32::from_rgb(12, 13, 14);
+pub const ACCENT: Color32 = Color32::from_rgb(214, 56, 46);
+pub const LAUNCH: Color32 = Color32::from_rgb(26, 115, 232);
+pub const GLASS: Color32 = Color32::from_rgba_premultiplied(11, 12, 14, 217);
+pub const GLASS_EDGE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 pub const WARN_FILL: Color32 = Color32::from_rgb(144, 96, 36);
 pub const WARN_BG: Color32 = Color32::from_rgb(36, 30, 22);
 pub const BAD_BG: Color32 = Color32::from_rgb(40, 22, 22);
@@ -50,6 +57,12 @@ pub mod icon {
     pub const BAD: &str = "\u{E4E4}";
     pub const WIFI: &str = "\u{E4EA}";
     pub const WIFI_OFF: &str = "\u{E4F2}";
+    pub const MINIMIZE: &str = "\u{E32A}";
+    pub const CLOSE: &str = "\u{E4F6}";
+    pub const MONITOR: &str = "\u{E32E}";
+    pub const SPEAKER: &str = "\u{E44A}";
+    pub const MEMORY: &str = "\u{E9C4}";
+    pub const SAVE: &str = "\u{E248}";
 }
 
 pub fn with_icon(icon: &str, text: &str) -> String {
@@ -58,6 +71,14 @@ pub fn with_icon(icon: &str, text: &str) -> String {
 
 pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
+}
+
+pub fn bold() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+pub fn light() -> FontFamily {
+    FontFamily::Name("light".into())
 }
 
 pub fn visuals() -> egui::Visuals {
@@ -97,12 +118,19 @@ pub fn fonts() -> FontDefinitions {
     };
     let regular = load("segoe", "segoeui.ttf");
     let bold = load("segoe-semibold", "seguisb.ttf");
+    // The wordmark's two weights, as in the frontend's top bar (700 and 300).
+    let wordmark = [("bold", load("segoe-bold", "segoeuib.ttf")), ("light", load("segoe-light", "segoeuil.ttf"))];
 
     let mut proportional = fonts.families[&FontFamily::Proportional].clone();
     proportional.splice(0..0, regular);
     proportional.push("phosphor".into());
     let mut strong = proportional.clone();
     strong.splice(0..0, bold);
+    for (family, font) in wordmark {
+        let mut list = proportional.clone();
+        list.splice(0..0, font);
+        fonts.families.insert(FontFamily::Name(family.into()), list);
+    }
     fonts.families.insert(FontFamily::Proportional, proportional);
     fonts.families.insert(semibold(), strong);
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().push("phosphor".into());
