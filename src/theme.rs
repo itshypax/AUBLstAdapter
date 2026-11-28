@@ -29,6 +29,8 @@ pub const GOOD_TEXT: Color32 = Color32::from_rgb(98, 217, 173);
 pub const WARN_TEXT: Color32 = Color32::from_rgb(255, 195, 107);
 pub const BAD_TEXT: Color32 = Color32::from_rgb(255, 133, 128);
 pub const DANGER_FILL: Color32 = Color32::from_rgb(128, 45, 41);
+// "Spiel starten" in the bottom bar, apart from the light primary buttons of the tabs.
+pub const LAUNCH: Color32 = Color32::from_rgb(38, 99, 204);
 pub const WARN_FILL: Color32 = Color32::from_rgb(144, 96, 36);
 pub const WARN_BG: Color32 = Color32::from_rgb(36, 30, 22);
 pub const BAD_BG: Color32 = Color32::from_rgb(40, 22, 22);
@@ -50,6 +52,12 @@ pub mod icon {
     pub const BAD: &str = "\u{E4E4}";
     pub const WIFI: &str = "\u{E4EA}";
     pub const WIFI_OFF: &str = "\u{E4F2}";
+    pub const MINIMIZE: &str = "\u{E32A}";
+    pub const CLOSE: &str = "\u{E4F6}";
+    pub const MONITOR: &str = "\u{E32E}";
+    pub const SPEAKER: &str = "\u{E44A}";
+    pub const MEMORY: &str = "\u{E9C4}";
+    pub const SAVE: &str = "\u{E248}";
 }
 
 pub fn with_icon(icon: &str, text: &str) -> String {

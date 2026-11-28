@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adapter;
+mod gamecfg;
 mod setup;
 mod theme;
 mod update;
@@ -16,6 +17,7 @@ use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
 use adapter::{Api, Level, Session, Shared, log_error};
+use gamecfg::{GameCfg, Settings};
 use theme::{icon, with_icon};
 
 // Same key and value names as the C# adapter, so a switch keeps the chosen paths.
@@ -28,6 +30,7 @@ const DEFAULT_GAME_DIR: &str = r"C:\Program Files\sixteentons entertainment\Emer
 const DEFAULT_SYNC_FILE: &str = "input.txt";
 const BIG_BUTTON: Vec2 = vec2(150.0, 40.0);
 const LOGO: &[u8] = include_bytes!("../assets/aublst.png");
+const EM4P: &str = "https://github.com/annabelsandford/em4_mem_patch";
 
 struct Config {
     api: String,
@@ -78,6 +81,13 @@ enum Pick {
     Broken(String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Dispatch,
+    Submod,
+    Game,
+}
+
 /// (colour, name, detail, what the folded status says when this row is the problem)
 type StatusRow = (Color32, &'static str, String, &'static str);
 
@@ -105,6 +115,12 @@ struct AdapterApp {
     logo: Option<egui::TextureHandle>,
     update: Arc<Mutex<Option<update::Ready>>>,
     update_waiting: bool,
+    // The hub always opens on the dispatch tab: running a round is what it's for.
+    tab: Tab,
+    game_cfg: Result<GameCfg, String>,
+    /// The edited copy of `game_cfg`'s settings; saved only on "Speichern".
+    settings: Option<Settings>,
+    exe_info: Option<setup::ExeInfo>,
 }
 
 impl AdapterApp {
@@ -140,6 +156,10 @@ impl AdapterApp {
             logo,
             update: Arc::new(Mutex::new(None)),
             update_waiting: false,
+            tab: Tab::Dispatch,
+            game_cfg: Err(String::new()),
+            settings: None,
+            exe_info: None,
         };
         app.check_game_dir();
         app.reload_config();
@@ -207,6 +227,20 @@ impl AdapterApp {
         } else {
             Pick::Ok
         };
+        self.load_game();
+    }
+
+    /// Reads em4.cfg and the exe header again: after a new folder, and after the game
+    /// quits, because it writes its config on the way out.
+    fn load_game(&mut self) {
+        let dir = Path::new(&self.game_dir);
+        self.exe_info = setup::game_exe(dir).and_then(|exe| setup::exe_info(&exe));
+        self.game_cfg = if matches!(self.game_dir_state, Pick::Ok) && !dir.join(gamecfg::FILE).is_file() {
+            Err("Noch keine em4.cfg. Das Spiel legt sie beim ersten Start an.".into())
+        } else {
+            GameCfg::load(dir)
+        };
+        self.settings = self.game_cfg.as_ref().ok().map(GameCfg::settings);
     }
 
     fn reload_config(&mut self) {
@@ -379,7 +413,13 @@ impl AdapterApp {
         ]
     }
 
-    fn header(&self, ui: &mut Ui, rows: &[StatusRow; 4]) {
+    /// The window draws its own title bar, so the tabs sit in it as in a game launcher.
+    fn title_bar(&mut self, ui: &mut Ui, rows: &[StatusRow; 4]) {
+        // Under every widget of the bar: whatever isn't a button moves the window.
+        let drag = ui.interact(ui.max_rect(), ui.scope_id().with("drag"), egui::Sense::click_and_drag());
+        if drag.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
         // Like the connection note in the AUBLst top bar: icon and coloured text, no frame.
         let (color, text) = if self.session.is_none() {
             (theme::DIM, "Getrennt")
@@ -392,19 +432,179 @@ impl AdapterApp {
         };
         let wifi = if color == theme::GOOD_TEXT { icon::WIFI } else { icon::WIFI_OFF };
         ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
             if let Some(logo) = &self.logo {
-                ui.add(egui::Image::from_texture((logo.id(), vec2(32.0, 32.0))).corner_radius(5));
+                ui.add(egui::Image::from_texture((logo.id(), vec2(22.0, 22.0))).corner_radius(4));
             }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("AUBLst Adapter").size(16.0).family(theme::semibold()).color(theme::STRONG));
-                ui.label(RichText::new("Emergency 4 und Leitstelle verbinden").size(11.5).color(theme::DIM));
-            });
+            ui.add(egui::Label::new(RichText::new("AUBLst").size(16.0).family(theme::semibold()).color(theme::STRONG)).selectable(false));
+            ui.add_space(14.0);
+            for (tab, label) in [(Tab::Dispatch, "Leitstelle"), (Tab::Submod, "Submod"), (Tab::Game, "Spiel")] {
+                ui.selectable_value(&mut self.tab, tab, RichText::new(label).size(14.0));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let bar_button = |ui: &mut Ui, glyph: &str, hover: &str| {
+                    ui.add(egui::Button::new(RichText::new(glyph).size(15.0)).frame_when_inactive(false).min_size(vec2(34.0, 28.0)))
+                        .on_hover_text(hover)
+                        .clicked()
+                };
+                if bar_button(ui, icon::CLOSE, "Schließen") {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if bar_button(ui, icon::MINIMIZE, "Minimieren") {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new(text).size(12.0).color(color));
                 ui.label(RichText::new(wifi).size(14.0).color(color));
             });
+        });
+    }
+
+    /// The same on every tab, like a launcher's: the game starts from here.
+    fn bottom_bar(&mut self, ui: &mut Ui) {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(theme::HINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running;
+                let hover = if self.game_running { "Das Spiel läuft schon" } else { "Erst Spielordner und Config wählen" };
+                let label = RichText::new(with_icon(icon::PLAY, "Spiel starten")).size(15.0).color(theme::STRONG);
+                let button = egui::Button::new(label).fill(theme::LAUNCH).min_size(BIG_BUTTON);
+                if ui.add_enabled(can_start, button).on_disabled_hover_text(hover).clicked() {
+                    self.run_game();
+                }
+                let folder = ui.add_enabled(Path::new(&self.game_dir).is_dir(), egui::Button::new(with_icon(icon::FOLDER, "Spielordner")));
+                if folder.on_hover_text("Im Explorer öffnen").clicked() {
+                    shell_open(&self.game_dir);
+                }
+            });
+        });
+    }
+
+    /// Without folder and config there is no code; the dispatch tab says where to fix that.
+    fn setup_hint(&mut self, ui: &mut Ui) {
+        if self.ready() || self.session.is_some() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::WARN).color(theme::WARN));
+            ui.label(RichText::new("Spielordner oder Config fehlt.").color(theme::WARN_TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Im Reiter Spiel wählen").clicked() {
+                    self.tab = Tab::Game;
+                }
+            });
+        });
+    }
+
+    fn game_settings(&mut self, ui: &mut Ui) {
+        let stored = match &self.game_cfg {
+            Ok(cfg) => cfg.settings(),
+            Err(e) => {
+                ui.label(RichText::new(e).color(theme::DIM));
+                return;
+            }
+        };
+        let Some(s) = &mut self.settings else { return };
+        let running = self.game_running;
+        if running {
+            ui.label(RichText::new("Das Spiel schreibt die Datei beim Beenden neu, ändern geht erst danach.").color(theme::DIM));
+        }
+        let changed = *s != stored;
+        let (mut save, mut reset) = (false, false);
+        ui.add_enabled_ui(!running, |ui| {
+            ui.spacing_mut().slider_width = 220.0;
+            egui::Grid::new("game_settings").num_columns(2).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
+                ui.label(with_icon(icon::MONITOR, "Auflösung"));
+                resolution_combo(ui, s);
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.fullscreen, "Vollbild");
+                    ui.checkbox(&mut s.shadows, "Schatten");
+                });
+                ui.end_row();
+                for (i, ((_, label), v)) in gamecfg::VOLUMES.iter().zip(&mut s.volumes).enumerate() {
+                    ui.label(if i == 0 { with_icon(icon::SPEAKER, label) } else { format!("      {label}") });
+                    ui.add(egui::Slider::new(v, 0.0..=1.0).custom_formatter(|n, _| format!("{:.0} %", n * 100.0)));
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let flash = matches!(self.copied, Some(("cfg", at)) if at.elapsed() < Duration::from_millis(1500));
+                    let label = if flash && !changed { with_icon(icon::CHECK, "Gespeichert") } else { with_icon(icon::SAVE, "Speichern") };
+                    save = ui.add_enabled(changed, egui::Button::new(label)).clicked();
+                    reset = ui.add_enabled(changed, egui::Button::new("Verwerfen")).clicked();
+                });
+            });
+        });
+        if reset {
+            self.settings = Some(stored);
+        } else if save
+            && let (Ok(cfg), Some(s)) = (&mut self.game_cfg, &self.settings)
+        {
+            cfg.apply(s);
+            match cfg.save() {
+                Ok(()) => {
+                    self.copied = Some(("cfg", Instant::now()));
+                    ui.ctx().request_repaint_after(Duration::from_millis(1600));
+                }
+                Err(e) => self.fail(e),
+            }
+        }
+    }
+
+    /// Only tells: patching would mean shipping a modified game exe.
+    fn mem_patch(&self, ui: &mut Ui) {
+        let (color, title, detail) = match self.exe_info {
+            None => (theme::OFF, "Keine Spiel-Exe gefunden", "Erst den Spielordner wählen."),
+            Some(info) if info.large_address => (theme::GOOD, "4-GB-Patch aktiv", "Das Spiel darf bis zu 4 GB Speicher nutzen."),
+            Some(info) if info.steam_drm => {
+                (theme::WARN, "4-GB-Patch nicht aktiv", "Steam-Fassung ohne Patch, das Spiel nutzt höchstens 2 GB Speicher.")
+            }
+            Some(_) => (theme::WARN, "4-GB-Patch nicht aktiv", "Das Spiel nutzt höchstens 2 GB Speicher.")
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::MEMORY).size(20.0).color(color));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(title).size(14.5).color(theme::STRONG));
+                ui.label(RichText::new(detail).size(11.5).color(theme::DIM));
+            });
+            if color == theme::WARN {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(with_icon(icon::OPEN, "EM4P")).on_hover_text(EM4P).clicked() && !shell_open(EM4P) {
+                        self.fail("Browser öffnen fehlgeschlagen".into());
+                    }
+                });
+            }
+        });
+    }
+
+    fn submod(&mut self, ui: &mut Ui) {
+        let Some(config) = &self.config else {
+            ui.label(RichText::new("Noch keine Config gewählt.").color(theme::DIM));
+            if ui.button("Im Reiter Spiel wählen").clicked() {
+                self.tab = Tab::Game;
+            }
+            return;
+        };
+        let config_file = adapter::beside_exe(&self.config_path);
+        let folder = setup::mod_folder(&config_file).unwrap_or_else(|| plain(&config.mod_id));
+        egui::Grid::new("submod").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
+            for (key, value) in [("Mod-Ordner", folder.clone()), ("Mod-ID", plain(&config.mod_id)), ("Config", config_file.display().to_string())] {
+                ui.label(RichText::new(key).color(theme::DIM));
+                ui.add(egui::Label::new(value).truncate());
+                ui.end_row();
+            }
+        });
+        let dir = Path::new(&self.game_dir).join("Mods").join(&folder);
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if ui.add_enabled(dir.is_dir(), egui::Button::new(with_icon(icon::FOLDER, "Mod-Ordner öffnen"))).clicked() {
+                shell_open(&dir.display().to_string());
+            }
         });
     }
 
@@ -484,7 +684,7 @@ impl AdapterApp {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(with_icon(icon::OPEN, "Öffnen")).clicked()
-                        && !open_in_browser(&url)
+                        && !shell_open(&url)
                     {
                         self.fail("Browser öffnen fehlgeschlagen".into());
                     }
@@ -558,24 +758,14 @@ impl AdapterApp {
             write_setting(REG_CONFIG, &self.config_path);
             self.reload_config();
         }
-        ui.horizontal(|ui| {
-            let note = if connected {
-                "Zum Ändern erst trennen."
-            } else if !self.ready() {
-                "Für einen Code braucht es Spielordner und Config."
-            } else {
-                ""
-            };
-            ui.label(RichText::new(note).color(theme::DIM));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running;
-                let hover = if self.game_running { "Das Spiel läuft schon" } else { "Erst Spielordner und Config wählen" };
-                let button = egui::Button::new(with_icon(icon::PLAY, "Spiel starten"));
-                if ui.add_enabled(can_start, button).on_disabled_hover_text(hover).clicked() {
-                    self.run_game();
-                }
-            });
-        });
+        let note = if connected {
+            "Zum Ändern erst trennen."
+        } else if !self.ready() {
+            "Für einen Code braucht es Spielordner und Config."
+        } else {
+            return;
+        };
+        ui.label(RichText::new(note).color(theme::DIM));
     }
 
     fn status(&mut self, ui: &mut Ui, rows: &[StatusRow; 4]) {
@@ -728,8 +918,56 @@ fn dot(ui: &mut Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
-/// explorer.exe drops URLs with a query string and opens Documents instead.
-fn open_in_browser(url: &str) -> bool {
+/// Lists every common size, plus the screen's own and whatever the config holds now.
+fn resolution_combo(ui: &mut Ui, s: &mut Settings) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: no arguments to get wrong, returns 0 on failure.
+    let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN) as u32, GetSystemMetrics(SM_CYSCREEN) as u32) };
+    let mut sizes = vec![(1280, 720), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
+    for size in [screen, (s.xres, s.yres)] {
+        if size.0 > 0 && !sizes.contains(&size) {
+            sizes.push(size);
+        }
+    }
+    sizes.sort();
+    egui::ComboBox::from_id_salt("resolution").width(200.0).selected_text(format!("{} × {}", s.xres, s.yres)).show_ui(ui, |ui| {
+        for (w, h) in sizes {
+            let label = if (w, h) == screen { format!("{w} × {h}  (Bildschirm)") } else { format!("{w} × {h}") };
+            if ui.selectable_label((s.xres, s.yres) == (w, h), label).clicked() {
+                (s.xres, s.yres) = (w, h);
+            }
+        }
+    });
+}
+
+/// Without a title bar from Windows the edges don't resize on their own.
+fn resize_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon as C, ResizeDirection as R};
+    const EDGE: f32 = 5.0;
+    let Some(pos) = ctx.pointer_hover_pos() else { return };
+    let rect = ctx.content_rect();
+    let (w, e) = (pos.x < rect.left() + EDGE, pos.x > rect.right() - EDGE);
+    let (n, s) = (pos.y < rect.top() + EDGE, pos.y > rect.bottom() - EDGE);
+    let (dir, cursor) = match (n, s, w, e) {
+        (true, _, true, _) => (R::NorthWest, C::ResizeNorthWest),
+        (true, _, _, true) => (R::NorthEast, C::ResizeNorthEast),
+        (_, true, true, _) => (R::SouthWest, C::ResizeSouthWest),
+        (_, true, _, true) => (R::SouthEast, C::ResizeSouthEast),
+        (true, ..) => (R::North, C::ResizeNorth),
+        (_, true, ..) => (R::South, C::ResizeSouth),
+        (.., true, _) => (R::West, C::ResizeWest),
+        (.., true) => (R::East, C::ResizeEast),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+/// Opens a URL in the browser or a folder in Explorer. explorer.exe itself drops URLs
+/// with a query string and opens Documents instead.
+fn shell_open(url: &str) -> bool {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, file) = (wide("open"), wide(url));
@@ -745,23 +983,52 @@ impl eframe::App for AdapterApp {
         // Worker threads only update shared state; repaint now and then to show it.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         if self.game_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let was_running = self.game_running;
             self.game_running = adapter::game_running();
             self.game_checked = Some(Instant::now());
+            if was_running && !self.game_running {
+                self.load_game();
+            }
         }
         self.apply_update();
         let rows = self.status_rows();
+        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+        let bar = |m: Margin| egui::Frame::new().fill(theme::CARD).inner_margin(m);
+        egui::Panel::top("title").frame(bar(Margin { left: 12, right: 6, top: 5, bottom: 5 })).show(ui, |ui| self.title_bar(ui, &rows));
+        egui::Panel::bottom("bar").frame(bar(Margin::symmetric(12, 10))).show(ui, |ui| self.bottom_bar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12))).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
-            self.header(ui, &rows);
-            card(ui, "Verbindung", |ui| self.connection(ui));
-            card(ui, "Spiel", |ui| self.paths(ui));
-            card(ui, "Status und Log", |ui| {
-                self.status(ui, &rows);
-                ui.separator();
-                self.log(ui);
-            });
+            match self.tab {
+                Tab::Dispatch => {
+                    card(ui, "Verbindung", |ui| {
+                        self.setup_hint(ui);
+                        self.connection(ui);
+                    });
+                    card(ui, "Status und Log", |ui| {
+                        self.status(ui, &rows);
+                        ui.separator();
+                        self.log(ui);
+                    });
+                }
+                Tab::Submod => card(ui, "Mod", |ui| self.submod(ui)),
+                Tab::Game => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        card(ui, "Ordner und Config", |ui| self.paths(ui));
+                        card(ui, "Grafik und Ton (em4.cfg)", |ui| self.game_settings(ui));
+                        card(ui, "Speicher-Patch", |ui| self.mem_patch(ui));
+                    });
+                }
+            }
         });
+        let ctx = ui.ctx().clone();
+        resize_edges(&ctx);
+        // Windows draws no frame around an undecorated window.
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("frame"))).rect_stroke(
+            ctx.content_rect(),
+            0,
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -777,9 +1044,10 @@ impl Drop for AdapterApp {
 
 fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("AUBLst Adapter")
-        .with_inner_size([520.0, 760.0])
-        .with_min_inner_size([460.0, 520.0]);
+        .with_title("AUBLst Hub")
+        .with_decorations(false)
+        .with_inner_size([640.0, 720.0])
+        .with_min_inner_size([520.0, 520.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO) {
         viewport = viewport.with_icon(icon);
     }
