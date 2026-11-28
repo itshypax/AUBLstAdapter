@@ -435,24 +435,18 @@ impl AdapterApp {
         let bar = ui.max_rect();
         ui.horizontal(|ui| {
             ui.set_min_height(bar.height());
-            // The wordmark as in the AUBLst frontend's top bar: logo, "AUB" bold, "LST" light
-            // and dim, the version small below.
+            // The wordmark as in the AUBLst frontend's top bar: logo, "AUB" bold, "LST" light and dim.
             if let Some(logo) = &self.logo {
                 ui.add(egui::Image::from_texture((logo.id(), vec2(26.0, 26.0))).corner_radius(4));
             }
-            ui.vertical(|ui| {
-                ui.add_space((bar.height() - 28.0) / 2.0);
-                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                ui.horizontal(|ui| {
-                    let mark = |text: &str, family, color| {
-                        let text = RichText::new(text).size(17.0).family(family).extra_letter_spacing(0.5).color(color);
-                        egui::Label::new(text).selectable(false)
-                    };
-                    ui.add(mark("AUB", theme::bold(), theme::STRONG));
-                    ui.add(mark("LST", theme::light(), theme::DIM));
-                });
-                let version = RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(9.0).color(theme::DIM);
-                ui.add(egui::Label::new(version).selectable(false));
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let mark = |text: &str, family, color| {
+                    let text = RichText::new(text).size(17.0).family(family).extra_letter_spacing(0.5).color(color);
+                    egui::Label::new(text).selectable(false)
+                };
+                ui.add(mark("AUB", theme::bold(), theme::STRONG));
+                ui.add(mark("LST", theme::light(), theme::DIM));
             });
             ui.add_space(24.0);
             for (tab, label) in [(Tab::Dispatch, "Leitstelle"), (Tab::Submod, "Submod"), (Tab::Game, "Spiel")] {
@@ -498,6 +492,9 @@ impl AdapterApp {
             if folder.on_hover_text("Im Explorer öffnen").clicked() {
                 shell_open(&self.game_dir);
             }
+            ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
+                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::HINT));
+            });
         });
         let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running;
         let hover = if self.game_running { "Das Spiel läuft schon" } else { "Erst Spielordner und Config wählen" };
