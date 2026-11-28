@@ -435,16 +435,24 @@ impl AdapterApp {
         let bar = ui.max_rect();
         ui.horizontal(|ui| {
             ui.set_min_height(bar.height());
+            // The wordmark as in the AUBLst frontend's top bar: logo, "AUB" bold, "LST" light
+            // and dim, the version small below.
             if let Some(logo) = &self.logo {
-                ui.add(egui::Image::from_texture((logo.id(), vec2(20.0, 20.0))).corner_radius(4));
+                ui.add(egui::Image::from_texture((logo.id(), vec2(26.0, 26.0))).corner_radius(4));
             }
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let mark = |text: &str, color: Color32| {
-                    egui::Label::new(RichText::new(text).size(17.0).family(theme::semibold()).italics().color(color)).selectable(false)
-                };
-                ui.add(mark("AUB", theme::STRONG));
-                ui.add(mark("LST", theme::ACCENT));
+            ui.vertical(|ui| {
+                ui.add_space((bar.height() - 28.0) / 2.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                ui.horizontal(|ui| {
+                    let mark = |text: &str, family, color| {
+                        let text = RichText::new(text).size(17.0).family(family).extra_letter_spacing(0.5).color(color);
+                        egui::Label::new(text).selectable(false)
+                    };
+                    ui.add(mark("AUB", theme::bold(), theme::STRONG));
+                    ui.add(mark("LST", theme::light(), theme::DIM));
+                });
+                let version = RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(9.0).color(theme::DIM);
+                ui.add(egui::Label::new(version).selectable(false));
             });
             ui.add_space(24.0);
             for (tab, label) in [(Tab::Dispatch, "Leitstelle"), (Tab::Submod, "Submod"), (Tab::Game, "Spiel")] {
@@ -490,9 +498,6 @@ impl AdapterApp {
             if folder.on_hover_text("Im Explorer öffnen").clicked() {
                 shell_open(&self.game_dir);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.5).color(theme::HINT));
-            });
         });
         let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running;
         let hover = if self.game_running { "Das Spiel läuft schon" } else { "Erst Spielordner und Config wählen" };
@@ -879,7 +884,8 @@ impl AdapterApp {
 }
 
 /// The submod's picture behind every tab, filling the panel like a launcher's: cut rather
-/// than stretched, the bottom kept (bridge and tram), shaded so the panels stay readable.
+/// than stretched, the bottom kept (bridge and tram), shaded so the panels stay readable
+/// and faded out into the bottom bar.
 fn backdrop(ui: &Ui, bg: &egui::TextureHandle) {
     let rect = ui.max_rect();
     let (picture, window) = (bg.aspect_ratio(), rect.aspect_ratio());
@@ -891,13 +897,19 @@ fn backdrop(ui: &Ui, bg: &egui::TextureHandle) {
     };
     let painter = ui.painter();
     painter.image(bg.id(), rect, uv, Color32::WHITE);
+    // (height share, shade) from top to bottom; the last stop is the bottom bar's colour.
+    let stops = [(0.0, theme::BG.gamma_multiply(0.8)), (0.55, theme::BG.gamma_multiply(0.35)), (1.0, theme::CHROME)];
     let mut shade = egui::Mesh::default();
-    let (top, bottom) = (theme::BG.gamma_multiply(0.8), theme::BG.gamma_multiply(0.4));
-    for (pos, color) in [(rect.left_top(), top), (rect.right_top(), top), (rect.right_bottom(), bottom), (rect.left_bottom(), bottom)] {
-        shade.colored_vertex(pos, color);
+    for (share, color) in stops {
+        let y = rect.top() + rect.height() * share;
+        shade.colored_vertex(egui::pos2(rect.left(), y), color);
+        shade.colored_vertex(egui::pos2(rect.right(), y), color);
     }
-    shade.add_triangle(0, 1, 2);
-    shade.add_triangle(0, 2, 3);
+    for band in 0..stops.len() as u32 - 1 {
+        let i = band * 2;
+        shade.add_triangle(i, i + 1, i + 3);
+        shade.add_triangle(i, i + 3, i + 2);
+    }
     painter.add(shade);
 }
 
@@ -1024,7 +1036,11 @@ impl eframe::App for AdapterApp {
             .frame(bar(Margin { left: 14, right: 6, top: 0, bottom: 0 }))
             .exact_size(44.0)
             .show(ui, |ui| self.title_bar(ui, &rows));
-        egui::Panel::bottom("bar").frame(bar(Margin::symmetric(14, 10))).show(ui, |ui| self.bottom_bar(ui));
+        // No line above the bottom bar: the picture fades into it.
+        egui::Panel::bottom("bar")
+            .frame(bar(Margin::symmetric(14, 10)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.bottom_bar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
             if let Some(bg) = &self.background {
                 backdrop(ui, bg);

@@ -73,6 +73,14 @@ pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
+pub fn bold() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+pub fn light() -> FontFamily {
+    FontFamily::Name("light".into())
+}
+
 pub fn visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
@@ -110,12 +118,19 @@ pub fn fonts() -> FontDefinitions {
     };
     let regular = load("segoe", "segoeui.ttf");
     let bold = load("segoe-semibold", "seguisb.ttf");
+    // The wordmark's two weights, as in the frontend's top bar (700 and 300).
+    let wordmark = [("bold", load("segoe-bold", "segoeuib.ttf")), ("light", load("segoe-light", "segoeuil.ttf"))];
 
     let mut proportional = fonts.families[&FontFamily::Proportional].clone();
     proportional.splice(0..0, regular);
     proportional.push("phosphor".into());
     let mut strong = proportional.clone();
     strong.splice(0..0, bold);
+    for (family, font) in wordmark {
+        let mut list = proportional.clone();
+        list.splice(0..0, font);
+        fonts.families.insert(FontFamily::Name(family.into()), list);
+    }
     fonts.families.insert(FontFamily::Proportional, proportional);
     fonts.families.insert(semibold(), strong);
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().push("phosphor".into());
