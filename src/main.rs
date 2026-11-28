@@ -2,6 +2,8 @@
 
 mod adapter;
 mod gamecfg;
+mod mods;
+mod publish;
 mod setup;
 mod theme;
 mod update;
@@ -24,6 +26,8 @@ use theme::{icon, with_icon};
 const REG_KEY: &str = r"Software\EMLst";
 const REG_GAME_DIR: &str = "SelectedFolderPath";
 const REG_CONFIG: &str = "SelectedConfigPath";
+const REG_MOD_CODES: &str = "ModAccessCodes";
+const REG_MOD_CHANNEL: &str = "ModChannel";
 const DEFAULT_GAME_DIR: &str = r"C:\Program Files\sixteentons entertainment\Emergency4";
 const DEFAULT_SYNC_FILE: &str = "input.txt";
 const BIG_BUTTON: Vec2 = vec2(150.0, 40.0);
@@ -120,6 +124,17 @@ struct AdapterApp {
     /// The edited copy of `game_cfg`'s settings; saved only on "Speichern".
     settings: Option<Settings>,
     exe_info: Option<setup::ExeInfo>,
+    // Submod tab. Everything that talks to the mod server runs in a thread, so the
+    // dispatch tab never waits on it.
+    catalog: Arc<Mutex<Option<Result<mods::Catalog, String>>>>,
+    codes: Vec<String>,
+    channel: String,
+    code_input: Option<String>,
+    code_note: Option<String>,
+    job: Option<Arc<Mutex<mods::Job>>>,
+    job_result: Option<Result<String, String>>,
+    installed: Option<mods::Installed>,
+    installed_checked: Option<Instant>,
 }
 
 impl AdapterApp {
@@ -161,10 +176,20 @@ impl AdapterApp {
             game_cfg: Err(String::new()),
             settings: None,
             exe_info: None,
+            catalog: Arc::default(),
+            codes: read_setting(REG_MOD_CODES, "").lines().map(str::to_string).filter(|c| !c.is_empty()).collect(),
+            channel: read_setting(REG_MOD_CHANNEL, ""),
+            code_input: None,
+            code_note: None,
+            job: None,
+            job_result: None,
+            installed: None,
+            installed_checked: None,
         };
         app.check_game_dir();
         app.reload_config();
         app.auto_setup();
+        app.load_catalog();
         let (shared, slot) = (app.shared.clone(), app.update.clone());
         std::thread::spawn(move || *slot.lock().unwrap() = update::fetch(&shared));
         app
@@ -432,6 +457,7 @@ impl AdapterApp {
             (if rows.iter().all(|r| r.0 == theme::GOOD) { theme::GOOD_TEXT } else { theme::WARN_TEXT }, "Verbunden")
         };
         let wifi = if color == theme::GOOD_TEXT { icon::WIFI } else { icon::WIFI_OFF };
+        let update = self.update_available();
         let bar = ui.max_rect();
         ui.horizontal(|ui| {
             ui.set_min_height(bar.height());
@@ -453,6 +479,9 @@ impl AdapterApp {
                 let on = self.tab == tab;
                 let text = RichText::new(label).size(14.0).color(if on { theme::STRONG } else { theme::DIM });
                 let tab_label = ui.add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false));
+                if tab == Tab::Submod && update {
+                    ui.painter().circle_filled(tab_label.rect.right_top() + vec2(4.0, 2.0), 3.5, theme::ACCENT);
+                }
                 let underline = if on { Some(theme::ACCENT) } else { tab_label.hovered().then_some(theme::BORDER) };
                 if let Some(color) = underline {
                     ui.painter().hline(tab_label.rect.x_range().expand(6.0), bar.bottom() - 1.0, Stroke::new(2.0, color));
@@ -496,8 +525,14 @@ impl AdapterApp {
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::HINT));
             });
         });
-        let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running;
-        let hover = if self.game_running { "Das Spiel läuft schon" } else { "Erst Spielordner und Config wählen" };
+        let can_start = matches!(self.game_dir_state, Pick::Ok) && self.config.is_some() && !self.game_running && !self.job_running();
+        let hover = if self.game_running {
+            "Das Spiel läuft schon"
+        } else if self.job_running() {
+            "Der Submod wird gerade installiert"
+        } else {
+            "Erst Spielordner und Config wählen"
+        };
         let label = RichText::new(with_icon(icon::PLAY, "Spiel starten")).size(16.0).family(theme::semibold()).color(theme::STRONG);
         let button = egui::Button::new(label).fill(theme::LAUNCH).corner_radius(5);
         let start = egui::Rect::from_center_size(bar.center(), vec2(210.0, BIG_BUTTON.y));
@@ -607,7 +642,247 @@ impl AdapterApp {
         });
     }
 
-    fn submod(&mut self, ui: &mut Ui) {
+    fn load_catalog(&self) {
+        let (slot, codes) = (self.catalog.clone(), self.codes.clone());
+        *slot.lock().unwrap() = None;
+        std::thread::spawn(move || *slot.lock().unwrap() = Some(mods::fetch_catalog(&mods::server(), &codes)));
+    }
+
+    /// The channels of the first mod in the catalog. shortcut: one mod only, the server
+    /// knows just the submod today; list them side by side once there is a second.
+    fn channels(&self) -> Vec<mods::Channel> {
+        let catalog = self.catalog.lock().unwrap();
+        let Some(Ok(catalog)) = catalog.as_ref() else { return Vec::new() };
+        let first = catalog.channels.first().map(|c| c.mod_id.clone()).unwrap_or_default();
+        catalog.channels.iter().filter(|c| c.mod_id == first).cloned().collect()
+    }
+
+    /// The chosen channel, else the one with the newest version: a tester who just
+    /// entered a code lands on the test channel.
+    fn selected_channel(&self) -> Option<mods::Channel> {
+        let channels = self.channels();
+        let newest = channels.iter().max_by(|a, b| a.published_at.cmp(&b.published_at)).cloned();
+        channels.into_iter().find(|c| c.name == self.channel).or(newest)
+    }
+
+    fn update_available(&self) -> bool {
+        match (&self.installed, self.selected_channel()) {
+            (Some(i), Some(c)) => i.version != c.version,
+            _ => false,
+        }
+    }
+
+    fn job_running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Picks up what worker threads finished: unknown codes, the end of an install.
+    fn poll_submod(&mut self) {
+        let unknown = match self.catalog.lock().unwrap().as_mut() {
+            Some(Ok(c)) => std::mem::take(&mut c.unknown_codes),
+            _ => Vec::new(),
+        };
+        if !unknown.is_empty() {
+            self.codes.retain(|c| !unknown.contains(c));
+            write_setting(REG_MOD_CODES, &self.codes.join("\n"));
+            self.code_note = Some(format!("Der Code {} gehört zu keinem Kanal.", unknown.join(", ")));
+        }
+        let finished = self.job.as_ref().and_then(|j| j.lock().unwrap().result.clone());
+        if let Some(result) = finished {
+            self.job = None;
+            match &result {
+                Ok(text) => self.note(Level::Good, text),
+                Err(e) => self.note(Level::Bad, &format!("Submod: {e}")),
+            }
+            self.job_result = Some(result);
+            self.installed_checked = None;
+            // A fresh install brings its dispatch config; take it if none is chosen yet.
+            self.auto_setup();
+        }
+        let stale = self.installed_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        if stale && let Some(channel) = self.selected_channel() {
+            self.installed = mods::installed(&Path::new(&self.game_dir).join("Mods").join(&channel.folder));
+            self.installed_checked = Some(Instant::now());
+        }
+    }
+
+    fn start_job(&mut self, channel: mods::Channel, trust: bool) {
+        let job = Arc::new(Mutex::new(mods::Job::default()));
+        let (codes, game_dir, slot) = (self.codes.clone(), PathBuf::from(&self.game_dir), job.clone());
+        let cache = adapter::beside_exe("hashcache.json");
+        std::thread::spawn(move || mods::run(mods::server(), codes, channel, game_dir, cache, trust, slot));
+        self.job = Some(job);
+        self.job_result = None;
+    }
+
+    /// Why installing is not possible right now, if it isn't.
+    fn submod_lock(&self, channel: &mods::Channel) -> Option<String> {
+        if self.session.is_some() {
+            Some("Während einer Leitstellen-Sitzung gesperrt. Erst trennen.".into())
+        } else if self.game_running {
+            Some("Erst das Spiel beenden.".into())
+        } else if !matches!(self.game_dir_state, Pick::Ok) {
+            Some("Erst den Spielordner im Reiter Spiel wählen.".into())
+        } else if !Path::new(&self.game_dir).join("Mods").join(&channel.base_folder).is_dir() {
+            Some(format!("{} fehlt. Nötig ist {} {}.", channel.base_folder, channel.base_folder, channel.base_label))
+        } else {
+            None
+        }
+    }
+
+    fn mod_server(&mut self, ui: &mut Ui) {
+        let loaded = self.catalog.lock().unwrap().as_ref().map(|r| r.as_ref().map(|_| ()).map_err(Clone::clone));
+        let channels = self.channels();
+        match loaded {
+            None => {
+                ui.label(RichText::new("Frage den Server nach Versionen.").color(theme::DIM));
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("Server nicht erreichbar: {e}")).color(theme::DIM));
+                if ui.button("Erneut versuchen").clicked() {
+                    self.load_catalog();
+                }
+            }
+            Some(Ok(())) if channels.is_empty() => {
+                ui.label(RichText::new("Auf dem Server liegt noch keine Version.").color(theme::DIM));
+            }
+            Some(Ok(())) => self.mod_version(ui, &channels),
+        }
+        self.add_code(ui);
+    }
+
+    fn mod_version(&mut self, ui: &mut Ui, channels: &[mods::Channel]) {
+        let Some(channel) = self.selected_channel() else { return };
+        let title = if channel.mod_name == channel.mod_id { channel.folder.clone() } else { channel.mod_name.clone() };
+        let running = self.job_running();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(16.0).family(theme::semibold()).color(theme::STRONG));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for c in channels.iter().rev() {
+                    let label = if c.public { c.name.clone() } else { format!("{} (privat)", c.name) };
+                    if ui.add_enabled(!running, egui::Button::selectable(c.name == channel.name, label)).clicked() {
+                        self.channel = c.name.clone();
+                        write_setting(REG_MOD_CHANNEL, &self.channel);
+                        self.installed_checked = None;
+                    }
+                }
+            });
+        });
+
+        let size = format!("{:.0} MB", channel.download_bytes as f64 / 1048576.0);
+        let (text, action) = match &self.installed {
+            None => (format!("Nicht installiert, neu ist {} ({size})", channel.version), Some("Installieren")),
+            Some(i) if i.version != channel.version => {
+                (format!("Installiert {}, neu ist {} ({size} höchstens)", i.version, channel.version), Some("Aktualisieren"))
+            }
+            Some(i) => (format!("Installiert {}, aktuell", i.version), None),
+        };
+        let lock = self.submod_lock(&channel);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).color(theme::TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match action {
+                Some(action) => {
+                    let label = RichText::new(action).size(14.0).color(theme::ON_PRIMARY);
+                    let button = egui::Button::new(label).fill(theme::PRIMARY).min_size(vec2(130.0, 32.0));
+                    let hover = lock.clone().unwrap_or_default();
+                    if ui.add_enabled(lock.is_none() && !running, button).on_disabled_hover_text(hover).clicked() {
+                        self.start_job(channel.clone(), true);
+                    }
+                }
+                None => {
+                    ui.label(RichText::new(with_icon(icon::CHECK, "Aktuell")).color(theme::GOOD_TEXT));
+                }
+            });
+        });
+        if let Some(lock) = &lock {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::WARN).color(theme::WARN));
+                ui.label(RichText::new(lock).color(theme::WARN_TEXT));
+            });
+        }
+
+        if let Some(job) = &self.job {
+            let j = job.lock().unwrap().clone();
+            let share = if j.total > 0 { j.done as f32 / j.total as f32 } else { 0.0 };
+            let detail = match j.phase.as_str() {
+                _ if j.total == 0 => j.phase.clone(),
+                "Prüfe Dateien" => format!("{}: {} von {}", j.phase, j.done, j.total),
+                _ => format!("{}: {:.0} von {:.0} MB", j.phase, j.done as f64 / 1048576.0, j.total as f64 / 1048576.0),
+            };
+            ui.add(egui::ProgressBar::new(share).text(detail).desired_height(22.0));
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        } else if let Some(result) = &self.job_result {
+            let (color, text) = match result {
+                Ok(t) => (theme::GOOD_TEXT, t.as_str()),
+                Err(e) => (theme::BAD_TEXT, e.as_str()),
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+        }
+
+        ui.horizontal(|ui| {
+            let can_repair = self.installed.is_some() && lock.is_none() && !running;
+            let hover = "Prüft jede Datei neu, ohne gemerkte Hashes, und ersetzt, was abweicht.";
+            if ui.add_enabled(can_repair, egui::Button::new("Reparieren")).on_hover_text(hover).clicked() {
+                self.start_job(channel.clone(), false);
+            }
+            let dir = Path::new(&self.game_dir).join("Mods").join(&channel.folder);
+            if ui.add_enabled(dir.is_dir(), egui::Button::new(with_icon(icon::FOLDER, "Mod-Ordner"))).clicked() {
+                shell_open(&dir.display().to_string());
+            }
+        });
+    }
+
+    /// Testers get a code for a private channel; it stays in the registry.
+    fn add_code(&mut self, ui: &mut Ui) {
+        let mut submit = false;
+        ui.horizontal(|ui| match &mut self.code_input {
+            None => {
+                if ui.button("Mit Code hinzufügen").clicked() {
+                    self.code_input = Some(String::new());
+                    self.code_note = None;
+                }
+                if let Some(note) = &self.code_note {
+                    ui.label(RichText::new(note).color(theme::WARN_TEXT));
+                }
+            }
+            Some(code) => {
+                let field = ui.add(egui::TextEdit::singleline(code).hint_text("Zugangscode").char_limit(40).desired_width(170.0));
+                field.request_focus();
+                submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                submit |= ui.add_enabled(!code.trim().is_empty(), egui::Button::new("Hinzufügen")).clicked();
+                if ui.button("Abbrechen").clicked() {
+                    self.code_input = None;
+                }
+            }
+        });
+        if submit && let Some(code) = self.code_input.take().map(|c| c.trim().to_uppercase()).filter(|c| !c.is_empty()) {
+            if !self.codes.contains(&code) {
+                self.codes.push(code);
+                write_setting(REG_MOD_CODES, &self.codes.join("\n"));
+            }
+            // The newest channel wins, which is usually the one the code just opened.
+            self.channel.clear();
+            self.load_catalog();
+        }
+    }
+
+    fn release_notes(&self, ui: &mut Ui) {
+        let Some(channel) = self.selected_channel() else {
+            ui.label(RichText::new("Keine Version gewählt.").color(theme::DIM));
+            return;
+        };
+        let date = channel.published_at.get(..10).and_then(|d| {
+            let p: Vec<&str> = d.split('-').collect();
+            (p.len() == 3).then(|| format!("{}.{}.{}", p[2], p[1], p[0]))
+        });
+        ui.label(RichText::new(format!("{}, {}", channel.version, date.unwrap_or_default())).color(theme::DIM));
+        let notes = if channel.notes.trim().is_empty() { "Keine Hinweise zu dieser Version." } else { channel.notes.as_str() };
+        egui::ScrollArea::vertical().id_salt("notes").auto_shrink([false, true]).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(notes).color(theme::TEXT)).wrap());
+        });
+    }
+
+    fn submod_config(&mut self, ui: &mut Ui) {
         let Some(config) = &self.config else {
             ui.label(RichText::new("Noch keine Config gewählt.").color(theme::DIM));
             if ui.button("Im Reiter Spiel wählen").clicked() {
@@ -1025,6 +1300,7 @@ impl eframe::App for AdapterApp {
             }
         }
         self.apply_update();
+        self.poll_submod();
         let rows = self.status_rows();
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
         ui.spacing_mut().button_padding = vec2(10.0, 5.0);
@@ -1057,7 +1333,13 @@ impl eframe::App for AdapterApp {
                     ui.scope_builder(in_rect(right), |ui| card(ui, "Log", |ui| self.log(ui)));
                 }
                 Tab::Submod => {
-                    ui.scope_builder(in_rect(left), |ui| card(ui, "Mod", |ui| self.submod(ui)));
+                    ui.scope_builder(in_rect(left), |ui| {
+                        egui::ScrollArea::vertical().id_salt("submod_left").show(ui, |ui| {
+                            card(ui, "Submod", |ui| self.mod_server(ui));
+                            card(ui, "Leitstellen-Config", |ui| self.submod_config(ui));
+                        });
+                    });
+                    ui.scope_builder(in_rect(right), |ui| card(ui, "Versionshinweise", |ui| self.release_notes(ui)));
                 }
                 Tab::Game => {
                     ui.scope_builder(in_rect(left), |ui| {
@@ -1097,6 +1379,9 @@ impl Drop for AdapterApp {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--publish") {
+        return publish::run();
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AUBLst Hub")
         .with_decorations(false)
