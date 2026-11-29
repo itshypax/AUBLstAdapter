@@ -28,6 +28,7 @@ pub const LOCAL_ONLY: &[&str] = &[
     "**/error.log",
     "**/hashcache.json",
     "**/hashcache.tmp",
+    "**/absturz-logfile.txt",
     "Scripts/**/*.py",
     "Scripts/Source/**",
 ];
@@ -667,6 +668,7 @@ mod tests {
                 "4_LST/AUBLstHub.exe",
                 "4_LST/AUBLstHub.old",
                 "4_LST/hashcache.json",
+                "4_LST/absturz-logfile.txt",
                 "4_LST/AUBMP.cfg",
                 "Scripts/build.py",
                 "Scripts/Tools/x.py",

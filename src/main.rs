@@ -35,6 +35,12 @@ const LOGO: &[u8] = include_bytes!("../assets/aublst.png");
 // The submod's multiplayer loading screen (UI/Game/Loading/bg_multiplayer.dds).
 const BACKGROUND: &[u8] = include_bytes!("../assets/background.png");
 const EM4P: &str = "https://github.com/annabelsandford/em4_mem_patch";
+const SUBMOD_FOLDER: &str = "AUBMP Hypax Submod";
+// From steamapps\appmanifest_757210.acf and the game's steam_appid.txt.
+const STEAM_VALIDATE: &str = "steam://validate/757210";
+/// Where the hub keeps logfile.txt of the last crash: the next game start overwrites the original.
+const CRASH_LOG: &str = "absturz-logfile.txt";
+const REPAIR_HINT: &str = "Prüft jede Datei neu, ohne gemerkte Hashes, und ersetzt, was abweicht.";
 
 struct Config {
     api: String,
@@ -370,10 +376,16 @@ impl AdapterApp {
         Some(format!("{}frontend?session_token={}", config.api.replace("backend/api.php", ""), self.token))
     }
 
-    fn run_game(&self) {
-        let Some(config) = &self.config else { return };
+    /// Starts `folder`, or without one the mod the dispatch config belongs to.
+    fn run_game(&self, folder: Option<&str>) {
         let Some(exe) = setup::game_exe(Path::new(&self.game_dir)) else { return };
-        let folder = setup::mod_folder(&adapter::beside_exe(&self.config_path)).unwrap_or_else(|| plain(&config.mod_id));
+        let folder = match (folder, &self.config) {
+            (Some(folder), _) => folder.to_string(),
+            (None, Some(config)) => {
+                setup::mod_folder(&adapter::beside_exe(&self.config_path)).unwrap_or_else(|| plain(&config.mod_id))
+            }
+            (None, None) => return,
+        };
         let result = std::process::Command::new(&exe)
             .args(["-game", "-mod", &folder])
             .current_dir(&self.game_dir)
@@ -534,10 +546,68 @@ impl AdapterApp {
             "Erst Spielordner und Config wählen"
         };
         let label = RichText::new(with_icon(icon::PLAY, "Spiel starten")).size(16.0).family(theme::semibold()).color(theme::STRONG);
-        let button = egui::Button::new(label).fill(theme::LAUNCH).corner_radius(5);
+        let side = |left: u8, right: u8| egui::CornerRadius { nw: left, sw: left, ne: right, se: right };
+        let button = egui::Button::new(label).fill(theme::LAUNCH).corner_radius(side(5, 0));
         let start = egui::Rect::from_center_size(bar.center(), vec2(210.0, BIG_BUTTON.y));
-        if ui.add_enabled_ui(can_start, |ui| ui.put(start, button).on_disabled_hover_text(hover).clicked()).inner {
-            self.run_game();
+        let (main, arrow) = start.split_left_right_at_x(start.right() - 34.0);
+        if ui.add_enabled_ui(can_start, |ui| ui.put(main, button).on_disabled_hover_text(hover).clicked()).inner {
+            self.run_game(None);
+        }
+        // The menu stays open without a config: its entries don't need one.
+        let caret = RichText::new(icon::CARET_DOWN).size(15.0).color(theme::STRONG);
+        let arrow = ui.put(arrow, egui::Button::new(caret).fill(theme::LAUNCH).corner_radius(side(0, 5)));
+        ui.painter().vline(arrow.rect.left(), arrow.rect.y_range().shrink(8.0), Stroke::new(1.0, theme::CHROME.gamma_multiply(0.6)));
+        egui::Popup::menu(&arrow.on_hover_text("Weitere Startarten")).align(egui::RectAlign::TOP_START).show(|ui| self.start_menu(ui));
+    }
+
+    fn start_menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(230.0);
+        let busy = if self.game_running {
+            Some("Das Spiel läuft schon.".to_string())
+        } else if !matches!(self.game_dir_state, Pick::Ok) {
+            Some("Erst den Spielordner im Reiter Spiel wählen.".into())
+        } else {
+            None
+        };
+
+        let submod = Path::new(&self.game_dir).join("Mods").join(SUBMOD_FOLDER);
+        let why = busy.clone().or_else(|| (!submod.is_dir()).then(|| format!("{SUBMOD_FOLDER} ist nicht installiert.")));
+        let start = ui
+            .add_enabled(why.is_none() && !self.job_running(), egui::Button::new(with_icon(icon::PLAY, "Submod starten")))
+            .on_hover_text(format!("Startet {SUBMOD_FOLDER}, auch wenn die Leitstellen-Config auf einen anderen Mod-Ordner zeigt."))
+            .on_disabled_hover_text(why.unwrap_or_else(|| "Der Submod wird gerade installiert.".into()));
+        if start.clicked() {
+            self.run_game(Some(SUBMOD_FOLDER));
+        }
+
+        let channel = self.selected_channel();
+        let why = match &channel {
+            None => Some("Der Mod-Server hat keine Version genannt.".to_string()),
+            Some(c) => self.submod_lock(c),
+        }
+        .or_else(|| self.installed.is_none().then(|| "Der Submod ist nicht installiert.".into()))
+        .or_else(|| self.job_running().then(|| "Der Submod wird gerade installiert.".into()));
+        let repair = ui
+            .add_enabled(why.is_none(), egui::Button::new(with_icon(icon::WRENCH, "Submod reparieren")))
+            .on_hover_text(REPAIR_HINT)
+            .on_disabled_hover_text(why.unwrap_or_default());
+        if repair.clicked()
+            && let Some(channel) = channel
+        {
+            self.start_job(channel, false);
+            // The progress bar lives there.
+            self.tab = Tab::Submod;
+        }
+
+        ui.separator();
+        let hint = "Lässt Steam die Dateien von EMERGENCY 4 Deluxe prüfen und fehlerhafte neu laden. Prüft nur das Grundspiel, \
+                    nicht AUBMP und nicht den Submod. Eine gepatchte Em4.exe (4-GB-Patch) ersetzt Steam dabei durch die Originaldatei.";
+        let validate = ui
+            .add_enabled(!self.game_running, egui::Button::new(with_icon(icon::SHIELD_CHECK, "Steam-Dateien prüfen")))
+            .on_hover_text(hint)
+            .on_disabled_hover_text("Erst das Spiel beenden.");
+        if validate.clicked() && !shell_open(STEAM_VALIDATE) {
+            self.fail("Steam lässt sich nicht öffnen".into());
         }
     }
 
@@ -584,6 +654,11 @@ impl AdapterApp {
                     ui.checkbox(&mut s.shadows, "Schatten");
                 });
                 ui.end_row();
+                for ((_, label, max), v) in gamecfg::DETAILS.iter().zip(&mut s.details) {
+                    ui.label(*label);
+                    ui.add(egui::Slider::new(v, 0..=*max).custom_formatter(|n, _| gamecfg::level_name(n as u8, *max).into()));
+                    ui.end_row();
+                }
                 for (i, ((_, label), v)) in gamecfg::VOLUMES.iter().zip(&mut s.volumes).enumerate() {
                     ui.label(if i == 0 { with_icon(icon::SPEAKER, label) } else { format!("      {label}") });
                     ui.add(egui::Slider::new(v, 0.0..=1.0).custom_formatter(|n, _| format!("{:.0} %", n * 100.0)));
@@ -612,6 +687,43 @@ impl AdapterApp {
                 }
                 Err(e) => self.fail(e),
             }
+        }
+    }
+
+    fn logs(&mut self, ui: &mut Ui) {
+        let log = Path::new(&self.game_dir).join(gamecfg::LOG);
+        let crash = adapter::beside_exe(CRASH_LOG);
+        let crashed_at = std::fs::metadata(&crash).and_then(|m| m.modified()).ok();
+        ui.horizontal(|ui| {
+            let open_log = ui
+                .add_enabled(log.is_file(), egui::Button::new(with_icon(icon::FILE, gamecfg::LOG)))
+                .on_hover_text("Das Log des laufenden oder letzten Spiels. Der nächste Start überschreibt es.");
+            if open_log.clicked() {
+                shell_open(&log.display().to_string());
+            }
+            let open_crash = ui
+                .add_enabled(crashed_at.is_some(), egui::Button::new(with_icon(icon::WARN, "Letzter Absturz")))
+                .on_hover_text("Das Log des Spiels, das zuletzt abgestürzt ist.")
+                .on_disabled_hover_text("Noch kein Absturz. Stürzt das Spiel ab, während der Hub offen ist, hebt er das Log auf.");
+            if open_crash.clicked() {
+                shell_open(&crash.display().to_string());
+            }
+            if let Some(at) = crashed_at {
+                let at = chrono::DateTime::<chrono::Local>::from(at).format("vom %d.%m.%Y, %H:%M");
+                ui.label(RichText::new(at.to_string()).size(11.5).color(theme::HINT));
+            }
+        });
+    }
+
+    /// EM4 writes no crash report of its own, only the end of logfile.txt knows.
+    fn keep_crash_log(&self) {
+        let Ok(log) = std::fs::read(Path::new(&self.game_dir).join(gamecfg::LOG)) else { return };
+        if !gamecfg::crashed(&log) {
+            return;
+        }
+        match std::fs::write(adapter::beside_exe(CRASH_LOG), &log) {
+            Ok(()) => self.note(Level::Warn, "Das Spiel ist abgestürzt. Das Log liegt im Reiter Spiel unter Letzter Absturz."),
+            Err(e) => self.fail(format!("Absturz-Log nicht gesichert: {e}")),
         }
     }
 
@@ -821,8 +933,7 @@ impl AdapterApp {
 
         ui.horizontal(|ui| {
             let can_repair = self.installed.is_some() && lock.is_none() && !running;
-            let hover = "Prüft jede Datei neu, ohne gemerkte Hashes, und ersetzt, was abweicht.";
-            if ui.add_enabled(can_repair, egui::Button::new("Reparieren")).on_hover_text(hover).clicked() {
+            if ui.add_enabled(can_repair, egui::Button::new("Reparieren")).on_hover_text(REPAIR_HINT).clicked() {
                 self.start_job(channel.clone(), false);
             }
             let dir = Path::new(&self.game_dir).join("Mods").join(&channel.folder);
@@ -1297,6 +1408,7 @@ impl eframe::App for AdapterApp {
             self.game_checked = Some(Instant::now());
             if was_running && !self.game_running {
                 self.load_game();
+                self.keep_crash_log();
             }
         }
         self.apply_update();
@@ -1346,6 +1458,7 @@ impl eframe::App for AdapterApp {
                         egui::ScrollArea::vertical().id_salt("game_left").show(ui, |ui| {
                             card(ui, "Ordner und Config", |ui| self.paths(ui));
                             card(ui, "Speicher-Patch", |ui| self.mem_patch(ui));
+                            card(ui, "Logs und Absturz", |ui| self.logs(ui));
                         });
                     });
                     ui.scope_builder(in_rect(right), |ui| {

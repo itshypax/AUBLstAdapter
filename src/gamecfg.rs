@@ -6,6 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "em4.cfg";
+/// `fs_logfile` in em4.cfg, written into the game folder and overwritten on every start.
+pub const LOG: &str = "logfile.txt";
 
 pub struct GameCfg {
     pub path: PathBuf,
@@ -20,11 +22,30 @@ pub struct Settings {
     pub fullscreen: bool,
     pub shadows: bool,
     pub volumes: [f32; 4],
+    pub details: [u8; 3],
 }
 
 /// (setting, label) in the order the sliders show them.
 pub const VOLUMES: [(&str, &str); 4] =
     [("a_3dvolume", "Geräusche"), ("a_2dvolume", "Oberfläche"), ("a_musicvolume", "Musik"), ("a_videovolume", "Videos")];
+
+/// (setting, label, highest level). The ranges are the ones Em4.exe checks the values
+/// against; the highest level is also the game's default.
+pub const DETAILS: [(&str, &str, u8); 3] =
+    [("e4_detaillevel", "Gesamtdetail", 2), ("r_tex_detail", "Texturen", 2), ("r_obj_detail", "Objekte", 4)];
+
+pub fn level_name(level: u8, max: u8) -> &'static str {
+    let names: &[&str] =
+        if max == 4 { &["Sehr niedrig", "Niedrig", "Mittel", "Hoch", "Sehr hoch"] } else { &["Niedrig", "Mittel", "Hoch"] };
+    names.get(level as usize).copied().unwrap_or("?")
+}
+
+/// A clean exit ends logfile.txt with the network shutdown; a crash leaves the log
+/// ending wherever the game was.
+pub fn crashed(log: &[u8]) -> bool {
+    const CLEAN_EXIT: &[u8] = b"Destroy Network...";
+    !log.windows(CLEAN_EXIT.len()).any(|w| w == CLEAN_EXIT)
+}
 
 impl GameCfg {
     pub fn load(game_dir: &Path) -> Result<Self, String> {
@@ -65,6 +86,7 @@ impl GameCfg {
             fullscreen: num("r_fullscreen").unwrap_or(1.0) != 0.0,
             shadows: num("e4_shadow").unwrap_or(1.0) != 0.0,
             volumes: VOLUMES.map(|(name, _)| num(name).unwrap_or(1.0).clamp(0.0, 1.0) as f32),
+            details: DETAILS.map(|(name, _, max)| num(name).unwrap_or(max as f64).clamp(0.0, max as f64) as u8),
         }
     }
 
@@ -76,6 +98,9 @@ impl GameCfg {
         for ((name, _), v) in VOLUMES.iter().zip(s.volumes) {
             // Two decimals are what a slider can set; more only looks like noise in the file.
             self.set(name, &format!("{:.2}", v));
+        }
+        for ((name, ..), v) in DETAILS.iter().zip(s.details) {
+            self.set(name, &v.to_string());
         }
     }
 }
@@ -111,7 +136,7 @@ mod tests {
 
     #[test]
     fn settings_change_only_their_values() {
-        let text = "<?xml version=\"1.0\" ?>\n<config>\n    <var name=\"a_2dvolume\" value=\"5.4506361484527588e-002\" />\n    <var name=\"r_fullscreen\" value=\"1\" />\n    <var name=\"r_xres\" value=\"1920\" />\n    <var name=\"r_yres\" value=\"1080\" />\n    <var name=\"e4_mincamz\" value=\"1400.\" />\n</config>\n";
+        let text = "<?xml version=\"1.0\" ?>\n<config>\n    <var name=\"a_2dvolume\" value=\"5.4506361484527588e-002\" />\n    <var name=\"r_fullscreen\" value=\"1\" />\n    <var name=\"r_xres\" value=\"1920\" />\n    <var name=\"r_yres\" value=\"1080\" />\n    <var name=\"e4_mincamz\" value=\"1400.\" />\n    <var name=\"r_obj_detail\" value=\"9\" />\n    <var name=\"r_tex_detail\" value=\"1\" />\n</config>\n";
         let root = std::env::temp_dir().join("aublst-adapter-gamecfg-test");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join(FILE), encode(text)).unwrap();
@@ -121,7 +146,9 @@ mod tests {
         assert_eq!((s.xres, s.yres, s.fullscreen), (1920, 1080, true));
         assert!((s.volumes[1] - 0.0545).abs() < 0.001);
         assert_eq!(s.volumes[2], 1.0, "a missing volume reads as full");
+        assert_eq!(s.details, [2, 1, 4], "missing reads as the game's default, out of range is clamped");
 
+        s.details[0] = 0;
         s.fullscreen = false;
         s.xres = 1600;
         s.volumes[2] = 0.5;
@@ -133,8 +160,17 @@ mod tests {
         assert_eq!(saved.get("r_xres"), Some("1600"));
         assert_eq!(saved.get("a_musicvolume"), Some("0.50"));
         assert_eq!(saved.get("e4_mincamz"), Some("1400."));
+        assert_eq!((saved.get("e4_detaillevel"), saved.get("r_tex_detail"), saved.get("r_obj_detail")), (Some("0"), Some("1"), Some("4")));
         assert!(saved.text.trim_end().ends_with("</config>"));
         assert_eq!(fs::read(root.join(FILE)).unwrap()[..2], [0xFF, 0xFE]);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_log_without_the_network_shutdown_is_a_crash() {
+        assert!(!crashed(b"Init Network...\r\n!GameLoop : 188 seconds\r\nDestroy Network...\r\n!WARNING: listener\r\n"));
+        assert!(crashed(b"Init Network...\r\n!GameLoop : 188 seconds\r\n"));
+        assert!(crashed(b""));
+        assert_eq!((level_name(0, 4), level_name(2, 2), level_name(5, 4)), ("Sehr niedrig", "Hoch", "?"));
     }
 }
