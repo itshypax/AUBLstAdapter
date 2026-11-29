@@ -809,10 +809,13 @@ impl AdapterApp {
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(icon::MEMORY).size(20.0).color(color));
+            // Leave room for the EM4P button, or the detail runs under it in the narrow card.
+            let button_room = if color == theme::WARN { 90.0 } else { 0.0 };
             ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width() - button_room);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(RichText::new(title).size(14.5).color(theme::STRONG));
-                ui.label(RichText::new(detail).size(11.5).color(theme::DIM));
+                ui.add(egui::Label::new(RichText::new(detail).size(11.5).color(theme::DIM)).wrap());
             });
             if color == theme::WARN {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
