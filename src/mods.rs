@@ -25,7 +25,8 @@ pub const LOCAL_ONLY: &[&str] = &[
     "4_LST/*.exe",
     "4_LST/*.new",
     "4_LST/*.old",
-    "**/error.log",
+    // Tools in the mod write logs, e.g. the FMS client beside its exe.
+    "**/*.log",
     "**/hashcache.json",
     "**/hashcache.tmp",
     "**/absturz-logfile.txt",
@@ -309,6 +310,10 @@ pub fn plan(m: &Manifest, mods_dir: &Path, cache: &mut HashCache, trust: bool, p
     let mut base_wrong = Vec::new();
     for (i, entry) in m.files.iter().enumerate() {
         progress(i, m.files.len());
+        // Older manifests still list files that are local now.
+        if matches_any(LOCAL_ONLY, &entry.path) {
+            continue;
+        }
         let target = join(&mod_dir, &entry.path);
         if target.is_file() && (matches_any(&m.keep, &entry.path) || cache.hash(&target, trust).is_ok_and(|h| h == entry.sha256)) {
             plan.unchanged += 1;
@@ -701,6 +706,7 @@ mod tests {
                 "4_LST/AUBLstHub.old",
                 "4_LST/hashcache.json",
                 "4_LST/absturz-logfile.txt",
+                "3_FMS/Client/EmergencyXFMSClient.log",
                 "4_LST/AUBMP.cfg",
                 "Scripts/build.py",
                 "Scripts/Tools/x.py",
@@ -806,6 +812,10 @@ mod tests {
         let error = plan(&m, &mods, &mut cache, true, &|_, _| {}).unwrap_err();
         assert!(error.contains("Nötig ist AUBMP 2.1"), "{error}");
         assert!(error.contains("(Maps/karte.e4m)"), "the player must see which file is off: {error}");
+
+        // Manifests published before logs were local still list them; a tool's own log always differs.
+        let m = parse_manifest(&manifest(vec![file("3_FMS/Client/EmergencyXFMSClient.log", "alter lauf", "base")])).unwrap();
+        assert!(plan(&m, &mods, &mut cache, true, &|_, _| {}).is_ok());
 
         let m = parse_manifest(&manifest(vec![file("Units/rtw.e4p", "rtw neu", "mod")])).unwrap();
         let plan = plan(&m, &mods, &mut cache, true, &|_, _| {}).unwrap();
