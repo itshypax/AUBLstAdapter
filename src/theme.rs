@@ -86,6 +86,12 @@ pub fn light() -> FontFamily {
     FontFamily::Name("light".into())
 }
 
+/// egui draws the bar's text in the selection stroke, which is dark for the white
+/// selection and vanishes on the empty part of the bar; blue and white read on both.
+pub fn progress(share: f32, text: impl Into<String>) -> egui::ProgressBar {
+    egui::ProgressBar::new(share).fill(LAUNCH).text(egui::RichText::new(text).color(STRONG))
+}
+
 pub fn visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;

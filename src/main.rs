@@ -1011,7 +1011,7 @@ impl AdapterApp {
                 "Prüfe Dateien" => format!("{}: {} von {}", j.phase, j.done, j.total),
                 _ => format!("{}: {:.0} von {:.0} MB", j.phase, j.done as f64 / 1048576.0, j.total as f64 / 1048576.0),
             };
-            ui.add(egui::ProgressBar::new(share).text(detail).desired_height(22.0));
+            ui.add(theme::progress(share, detail).desired_height(22.0));
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         } else if let Some(result) = &self.job_result {
             let (color, text) = match result {

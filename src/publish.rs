@@ -559,7 +559,7 @@ impl eframe::App for PublishApp {
             let s = self.status.lock().unwrap();
             if self.busy && s.result.is_none() {
                 let share = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
-                ui.add(egui::ProgressBar::new(share).text(&s.text));
+                ui.add(theme::progress(share, s.text.as_str()));
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
             if let Some(result) = &s.result {
