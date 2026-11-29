@@ -1028,13 +1028,16 @@ impl AdapterApp {
                 shell_open(&dir.display().to_string());
             }
             let busy = self.catalog_busy.load(Ordering::SeqCst) || self.update_busy.load(Ordering::SeqCst);
-            let check = egui::Button::new(with_icon(icon::REFRESH, "Nach Updates suchen"));
-            let hover = "Fragt den Server nach neuen Submod-Versionen und GitHub nach einem neuen Hub.";
-            if ui.add_enabled(!busy, check).on_hover_text(hover).clicked() {
+            // The card is narrow: the last check goes in the tooltip, not beside the button.
+            let label = if busy { "Suche …" } else { "Nach Updates suchen" };
+            let hover = format!(
+                "Fragt den Server nach neuen Submod-Versionen und GitHub nach einem neuen Hub. Zuletzt geprüft {}.",
+                self.checked.1
+            );
+            let check = egui::Button::new(with_icon(icon::REFRESH, label));
+            if ui.add_enabled(!busy, check).on_hover_text(&hover).on_disabled_hover_text(&hover).clicked() {
                 self.check_updates();
             }
-            let hint = if busy { "Suche …".to_string() } else { format!("Zuletzt geprüft {}", self.checked.1) };
-            ui.label(RichText::new(hint).size(11.0).color(theme::HINT));
         });
     }
 
