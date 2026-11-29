@@ -37,6 +37,10 @@ impl Delta {
     }
 }
 
+/// Uploaded even when the AUBMP has the same bytes: some AUBMP downloads come without
+/// these mod-root files, and a missing base file blocks the whole install.
+const ALWAYS_UPLOAD: &[&str] = &["e4mod.*"];
+
 /// A file counts as "base" when the AUBMP holds the same bytes anywhere, so a moved
 /// file isn't uploaded again.
 pub fn delta(mod_dir: &Path, base_dir: &Path, cache: &mut HashCache, progress: &dyn Fn(usize, usize)) -> std::io::Result<Delta> {
@@ -67,7 +71,7 @@ pub fn delta(mod_dir: &Path, base_dir: &Path, cache: &mut HashCache, progress: &
             Some(_) => d.changed += 1,
             None => d.added += 1,
         }
-        if base_hashes.contains(f.sha256.as_str()) {
+        if base_hashes.contains(f.sha256.as_str()) && !ALWAYS_UPLOAD.iter().any(|p| mods::glob(p, &f.path)) {
             f.origin = Origin::Base;
         } else if queued.insert(f.sha256.clone()) {
             d.upload.push((f.path.clone(), f.size, f.sha256.clone()));
@@ -640,14 +644,20 @@ mod tests {
         put("Sub/Units/neu2.txt", "neu");
         put("Sub/.git/HEAD", "ref");
         put("Sub/LST.sync", "läuft");
+        put("AUBMP/e4mod.key", "key");
+        put("Sub/e4mod.key", "key");
 
         let mut cache = HashCache::load(root.join("cache.json"));
         let d = delta(&root.join("Sub"), &root.join("AUBMP"), &mut cache, &|_, _| {}).unwrap();
-        assert_eq!((d.same, d.changed, d.added, d.removed), (1, 1, 3, 1));
-        assert_eq!(d.files.len(), 5, "no .git, no LST.sync");
+        assert_eq!((d.same, d.changed, d.added, d.removed), (2, 1, 3, 1));
+        assert_eq!(d.files.len(), 6, "no .git, no LST.sync");
         let mut uploads: Vec<&str> = d.upload.iter().map(|u| u.0.as_str()).collect();
         uploads.sort();
-        assert_eq!(uploads, ["Units/neu.txt", "Units/rtw.e4p"], "moved AUBMP files and duplicates go up once or not at all");
+        assert_eq!(
+            uploads,
+            ["Units/neu.txt", "Units/rtw.e4p", "e4mod.key"],
+            "moved AUBMP files and duplicates go up once or not at all, e4mod files always"
+        );
 
         let m = mods::parse_manifest(&{
             let mut v = manifest_json(&d, "Sub", "AUBMP", "2.1");
