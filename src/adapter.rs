@@ -140,6 +140,19 @@ pub struct Shared {
     pub outbox: VecDeque<Value>,
     /// The mod's last feature line and when it came.
     pub game_features: Option<(Value, Instant)>,
+    /// A round started in another mod than the config's; its handshake waits here.
+    pub wrong_mod: Option<WrongMod>,
+}
+
+/// Only the submod names itself in the log (`x` line), so only it can be told apart
+/// from the AUBMP it builds on.
+pub const SUBMOD_ID: &str = "AUBMP_Hypax_Submod";
+
+#[derive(Debug, PartialEq)]
+pub struct WrongMod {
+    /// The mod id the game announced, None for a mod that doesn't announce itself.
+    pub running: Option<String>,
+    pub handshake: String,
 }
 
 impl Shared {
@@ -238,7 +251,7 @@ impl Session {
     }
 
     /// Answers the game's handshake. From here on the game reads the sync file from the start.
-    fn handshake(&self, text: &str) -> io::Result<()> {
+    pub fn handshake(&self, text: &str) -> io::Result<()> {
         let mut active = self.sync.lock().unwrap();
         write_sync_file(&self.sync_file, &[format!("42|{text}")], true)?;
         *active = true;
@@ -494,6 +507,8 @@ pub struct Batch {
     time: Map<String, Value>,
     rejections: u32,
     pub features: Option<Value>,
+    /// The mod id from the submod's `x` line, read before its handshake.
+    announced: Option<String>,
 }
 
 /// How often the server may answer a sync without "ok" before the batch is dropped.
@@ -527,6 +542,10 @@ impl Batch {
         let rest = chars.as_str();
         if kind == 'i' {
             return Some(rest.to_string());
+        }
+        if kind == 'x' {
+            self.announced = Some(rest.trim().to_string());
+            return None;
         }
         let Ok(Value::Object(data)) = serde_json::from_str::<Value>(rest) else {
             return None;
@@ -760,7 +779,7 @@ pub fn run_log_monitor(s: Session) {
                         sh.server_down_since = None;
                         sh.rejecting = false;
                     });
-                    batch = Batch::default();
+                    batch = Batch { announced: batch.announced.take(), ..Default::default() };
                     None
                 }
                 Ok(res) => Some(res.to_string()),
@@ -788,7 +807,7 @@ pub fn run_log_monitor(s: Session) {
                     let text = format!("Sync {MAX_REJECTIONS}-mal abgelehnt, Daten verworfen. Antwort: {answer}");
                     log_error(&format!("{text}. Daten: {dropped}"));
                     s.note(Level::Bad, format!("{text}. Die Daten stehen im error.log."));
-                    batch = Batch::default();
+                    batch = Batch { announced: batch.announced.take(), ..Default::default() };
                 } else {
                     s.fail(format!("Sync abgelehnt: {answer}"));
                 }
@@ -820,6 +839,17 @@ fn take_lines(s: &Session, batch: &mut Batch, lines: &[String], restarted: bool,
             s.update(|sh| sh.game_features = Some((features, Instant::now())));
         }
         if let Some(handshake) = handshake {
+            let running = batch.announced.take();
+            let wrong = match &running {
+                Some(id) => !id.eq_ignore_ascii_case(&s.mod_id),
+                None => s.mod_id.eq_ignore_ascii_case(SUBMOD_ID),
+            };
+            if wrong {
+                // The window switches the config and answers it in a new session.
+                s.update(|sh| sh.wrong_mod = Some(WrongMod { running, handshake }));
+                *awaiting_handshake = true;
+                continue;
+            }
             match s.handshake(&handshake) {
                 Ok(()) => {
                     *awaiting_handshake = false;
@@ -1371,6 +1401,31 @@ mod tests {
         );
         assert_eq!(s.shared.lock().unwrap().game_log.len(), 3);
         assert_eq!(batch.summary(), "1 Fahrzeug");
+    }
+
+    #[test]
+    fn a_handshake_from_another_mod_is_held_back() {
+        let sync_file = temp("wrong_mod.txt");
+        let handshake = |config: &str, lines: &[&str]| {
+            let mut s = session(&sync_file, "");
+            s.mod_id = config.into();
+            let _ = std::fs::remove_file(&sync_file);
+            let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+            take_lines(&s, &mut Batch::default(), &lines, false, &mut true);
+            let wrong = s.shared.lock().unwrap().wrong_mod.take();
+            (s.round_active(), wrong)
+        };
+        // The submod logs its id right before the handshake.
+        assert_eq!(handshake(SUBMOD_ID, &["!LSTcmd::xAUBMP_Hypax_Submod", "!LSTcmd::i7"]), (true, None));
+        assert_eq!(
+            handshake("AUBMP", &["!LSTcmd::xAUBMP_Hypax_Submod", "!LSTcmd::i7"]),
+            (false, Some(WrongMod { running: Some(SUBMOD_ID.into()), handshake: "7".into() }))
+        );
+        assert!(!sync_file.exists(), "the handshake must not land in another mod's sync file");
+        // Without the line it is not the submod; other mods never send it.
+        assert_eq!(handshake(SUBMOD_ID, &["!LSTcmd::i7"]), (false, Some(WrongMod { running: None, handshake: "7".into() })));
+        assert_eq!(handshake("AUBMP", &["!LSTcmd::i7"]), (true, None));
+        assert_eq!(handshake("Bieberfelde", &["!LSTcmd::i7"]), (true, None));
     }
 
     #[test]
