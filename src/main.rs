@@ -1083,14 +1083,28 @@ impl AdapterApp {
             ui.label(RichText::new("Keine Version gewählt.").color(theme::DIM));
             return;
         };
-        let date = channel.published_at.get(..10).and_then(|d| {
-            let p: Vec<&str> = d.split('-').collect();
-            (p.len() == 3).then(|| format!("{}.{}.{}", p[2], p[1], p[0]))
-        });
-        ui.label(RichText::new(format!("{}, {}", channel.version, date.unwrap_or_default())).color(theme::DIM));
-        let notes = if channel.notes.trim().is_empty() { "Keine Hinweise zu dieser Version." } else { channel.notes.as_str() };
+        let fresh = self.versions_behind().unwrap_or(0);
         egui::ScrollArea::vertical().id_salt("notes").auto_shrink([false, true]).show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(notes).color(theme::TEXT)).wrap());
+            for (n, release) in channel.history.iter().enumerate() {
+                if n > 0 {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
+                let date = release.published_at.get(..10).and_then(|d| {
+                    let p: Vec<&str> = d.split('-').collect();
+                    (p.len() == 3).then(|| format!(", {}.{}.{}", p[2], p[1], p[0]))
+                });
+                ui.horizontal(|ui| {
+                    let head = format!("{}{}", release.version, date.unwrap_or_default());
+                    ui.label(RichText::new(head).family(theme::semibold()).color(theme::STRONG));
+                    if n < fresh {
+                        ui.label(RichText::new("Neu").size(11.0).family(theme::bold()).color(theme::ACCENT));
+                    }
+                });
+                let notes = if release.notes.trim().is_empty() { "Keine Hinweise zu dieser Version." } else { release.notes.as_str() };
+                ui.add(egui::Label::new(RichText::new(notes).color(theme::TEXT)).wrap());
+            }
         });
     }
 

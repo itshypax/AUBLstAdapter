@@ -486,11 +486,19 @@ pub struct Channel {
     pub folder: String,
     pub base_folder: String,
     pub base_label: String,
-    pub notes: String,
     pub published_at: String,
     pub download_bytes: u64,
     /// Every published version, newest first; empty from a server before 2026-11-29.
     pub versions: Vec<String>,
+    /// The last few versions with their notes, newest first; at least the current one.
+    pub history: Vec<Release>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub version: String,
+    pub notes: String,
+    pub published_at: String,
 }
 
 impl Channel {
@@ -512,6 +520,12 @@ pub fn parse_catalog(v: &Value) -> Catalog {
     for m in v["mods"].as_array().into_iter().flatten() {
         for c in m["channels"].as_array().into_iter().flatten() {
             let ver = &c["version"];
+            let release = |v: &Value| Release { version: text(&v["version"]), notes: text(&v["notes"]), published_at: text(&v["published_at"]) };
+            let mut history: Vec<Release> = c["history"].as_array().into_iter().flatten().map(release).collect();
+            // A server before 2026-11-29 only sends the current version's notes.
+            if history.is_empty() {
+                history.push(release(ver));
+            }
             channels.push(Channel {
                 mod_id: text(&m["mod_id"]),
                 mod_name: text(&m["name"]),
@@ -521,10 +535,10 @@ pub fn parse_catalog(v: &Value) -> Catalog {
                 folder: text(&ver["folder"]),
                 base_folder: text(&ver["base_folder"]),
                 base_label: text(&ver["base_label"]),
-                notes: text(&ver["notes"]),
                 published_at: text(&ver["published_at"]),
                 download_bytes: ver["download_bytes"].as_u64().unwrap_or(0),
                 versions: c["versions"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                history,
             });
         }
     }
@@ -829,5 +843,19 @@ mod tests {
         // Withdrawn or from another channel: the count is unknown, the tab shows a dot.
         assert_eq!(stable.behind("0.9"), None);
         assert_eq!(old_server.behind("1.0"), None);
+    }
+
+    #[test]
+    fn a_channel_keeps_the_notes_of_recent_versions() {
+        let v = json!({ "mods": [{ "mod_id": "SUB", "channels": [
+            { "name": "Stabil", "version": { "version": "1.1", "folder": "Sub", "notes": "neu" },
+              "history": [{ "version": "1.1", "notes": "neu", "published_at": "2026-11-20 10:00:00" }, { "version": "1.0", "notes": "alt" }] },
+            { "name": "Alt", "version": { "version": "1.1", "folder": "Sub", "notes": "neu", "published_at": "2026-11-20 10:00:00" } },
+        ]}] });
+        let catalog = parse_catalog(&v);
+        let notes = |c: &Channel| c.history.iter().map(|r| (r.version.clone(), r.notes.clone())).collect::<Vec<_>>();
+        assert_eq!(notes(&catalog.channels[0]), [("1.1".into(), "neu".into()), ("1.0".into(), "alt".into())]);
+        // An older server: only the current version, taken from its version block.
+        assert_eq!(catalog.channels[1].history, [Release { version: "1.1".into(), notes: "neu".into(), published_at: "2026-11-20 10:00:00".into() }]);
     }
 }
