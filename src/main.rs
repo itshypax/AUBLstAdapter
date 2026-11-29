@@ -691,14 +691,16 @@ impl AdapterApp {
     }
 
     fn logs(&mut self, ui: &mut Ui) {
-        let log = Path::new(&self.game_dir).join(gamecfg::LOG);
+        let log = adapter::last_game_log(Path::new(&self.game_dir));
         let crash = adapter::beside_exe(CRASH_LOG);
         let crashed_at = std::fs::metadata(&crash).and_then(|m| m.modified()).ok();
         ui.horizontal(|ui| {
             let open_log = ui
-                .add_enabled(log.is_file(), egui::Button::new(with_icon(icon::FILE, gamecfg::LOG)))
+                .add_enabled(log.is_some(), egui::Button::new(with_icon(icon::FILE, adapter::LOG_FILE)))
                 .on_hover_text("Das Log des laufenden oder letzten Spiels. Der nächste Start überschreibt es.");
-            if open_log.clicked() {
+            if open_log.clicked()
+                && let Some(log) = &log
+            {
                 shell_open(&log.display().to_string());
             }
             let open_crash = ui
@@ -717,7 +719,7 @@ impl AdapterApp {
 
     /// EM4 writes no crash report of its own, only the end of logfile.txt knows.
     fn keep_crash_log(&self) {
-        let Ok(log) = std::fs::read(Path::new(&self.game_dir).join(gamecfg::LOG)) else { return };
+        let Some(log) = adapter::last_game_log(Path::new(&self.game_dir)).and_then(|p| std::fs::read(p).ok()) else { return };
         if !gamecfg::crashed(&log) {
             return;
         }

@@ -703,6 +703,12 @@ fn empty_log(log: &Path) -> io::Result<File> {
     File::create(log)
 }
 
+/// The log of the running or last game. During a session the monitor empties
+/// logfile.txt once the game ends, so then the copy holds it.
+pub fn last_game_log(game_dir: &Path) -> Option<PathBuf> {
+    [LOG_FILE, PREV_LOG_FILE].iter().map(|name| game_dir.join(name)).find(|p| p.metadata().is_ok_and(|m| m.len() > 0))
+}
+
 /// Follows the game log and forwards what the mod reports, once per second.
 pub fn run_log_monitor(s: Session) {
     let log = s.game_dir.join(LOG_FILE);
@@ -1142,6 +1148,18 @@ mod tests {
         // A second emptying of the already empty log must not wipe the copy.
         empty_log(&log).unwrap();
         assert_eq!(std::fs::read_to_string(&prev).unwrap(), "round 1");
+    }
+
+    #[test]
+    fn the_last_game_log_is_the_copy_once_the_log_was_emptied() {
+        let dir = std::env::temp_dir().join(format!("aublst-last-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(last_game_log(&dir), None);
+        std::fs::write(dir.join(LOG_FILE), "round 2").unwrap();
+        assert_eq!(last_game_log(&dir), Some(dir.join(LOG_FILE)));
+        empty_log(&dir.join(LOG_FILE)).unwrap();
+        assert_eq!(last_game_log(&dir), Some(dir.join(PREV_LOG_FILE)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

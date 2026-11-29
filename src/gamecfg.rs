@@ -6,8 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "em4.cfg";
-/// `fs_logfile` in em4.cfg, written into the game folder and overwritten on every start.
-pub const LOG: &str = "logfile.txt";
 
 pub struct GameCfg {
     pub path: PathBuf,
