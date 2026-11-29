@@ -15,8 +15,22 @@ pub const SERVER: &str = "https://game.aublst.de/backend/adapter.php/v1";
 /// Written into the mod folder after an install; says which version is there.
 pub const MARKER: &str = "aublst-version.json";
 /// Never published and never deleted: the author's working files and what the game
-/// or the adapter write into a mod folder.
-pub const LOCAL_ONLY: &[&str] = &[".git/**", ".gitignore", MARKER, "LST.sync", "4_LST/*.exe", "**/error.log"];
+/// or the hub write into a mod folder. The hub may sit in 4_LST and keeps its hash cache
+/// and update leftovers beside itself.
+pub const LOCAL_ONLY: &[&str] = &[
+    ".git/**",
+    ".gitignore",
+    MARKER,
+    "LST.sync",
+    "4_LST/*.exe",
+    "4_LST/*.new",
+    "4_LST/*.old",
+    "**/error.log",
+    "**/hashcache.json",
+    "**/hashcache.tmp",
+    "Scripts/**/*.py",
+    "Scripts/Source/**",
+];
 /// Inside a backup folder the hub made, so pruning never touches backups of the mod's own scripts.
 const BACKUP_MARK: &str = "aublst-hub-backup.txt";
 const TEMP_SUFFIX: &str = ".aublst-tmp";
@@ -646,14 +660,27 @@ mod tests {
         assert!(glob(".git/**", ".git/x"));
         let found = {
             let dir = temp("walk");
-            for rel in [".git/HEAD", ".gitignore", "LST.sync", "4_LST/AUBLstHub.exe", "4_LST/AUBMP.cfg", "Units/a.txt"] {
+            for rel in [
+                ".git/HEAD",
+                ".gitignore",
+                "LST.sync",
+                "4_LST/AUBLstHub.exe",
+                "4_LST/AUBLstHub.old",
+                "4_LST/hashcache.json",
+                "4_LST/AUBMP.cfg",
+                "Scripts/build.py",
+                "Scripts/Tools/x.py",
+                "Scripts/Source/Command/a.script",
+                "Scripts/Game/Command/a.script",
+                "Units/a.txt",
+            ] {
                 put(&dir, rel, "x");
             }
             let found = walk(&dir);
             fs::remove_dir_all(&dir).unwrap();
             found
         };
-        assert_eq!(found, ["4_LST/AUBMP.cfg", "Units/a.txt"]);
+        assert_eq!(found, ["4_LST/AUBMP.cfg", "Scripts/Game/Command/a.script", "Units/a.txt"]);
     }
 
     #[test]
