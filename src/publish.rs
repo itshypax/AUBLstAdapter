@@ -95,6 +95,44 @@ pub fn manifest_json(d: &Delta, folder: &str, base_folder: &str, base_label: &st
     })
 }
 
+/// A published version as the Zentrale lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Published {
+    pub mod_id: String,
+    pub channel: String,
+    pub version: String,
+    pub at: String,
+}
+
+/// The published versions of every channel in the Zentrale's `admin_mod_releases`, newest first.
+pub fn published(releases: &Value) -> Vec<Published> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let mut list: Vec<Published> = releases["channels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| {
+            c["versions"].as_array().into_iter().flatten().filter(|v| v["status"] == "published").map(|v| Published {
+                mod_id: text(&c["mod_id"]),
+                channel: text(&c["name"]),
+                version: text(&v["version"]),
+                at: text(&v["published_at"]),
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b.at.cmp(&a.at));
+    list
+}
+
+/// One more than the highest version by number, not the newest: the server takes a
+/// version number only once per mod, whichever channel it went to.
+pub fn next_version<'a>(versions: impl Iterator<Item = &'a str>) -> Option<String> {
+    let parse = |v: &str| v.trim().split('.').map(|p| p.parse::<u64>().ok()).collect::<Option<Vec<u64>>>();
+    let mut top = versions.filter_map(parse).max()?;
+    *top.last_mut()? += 1;
+    Some(top.iter().map(u64::to_string).collect::<Vec<_>>().join("."))
+}
+
 // ------------------------------------------------------------------ operator key
 
 fn wide(s: &str) -> Vec<u16> {
@@ -226,6 +264,9 @@ fn upload(r: &Release, files: &[(String, u64, String)], status: &Mutex<Status>) 
 
 // ------------------------------------------------------------------ window
 
+/// What a worker thread hands back: None while it runs.
+type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
+
 struct PublishApp {
     game_dir: String,
     folders: Vec<String>,
@@ -238,10 +279,13 @@ struct PublishApp {
     notes: String,
     key: Option<String>,
     key_input: String,
-    delta: Arc<Mutex<Option<Result<Delta, String>>>>,
+    delta: Slot<Delta>,
     counting: Arc<Mutex<(usize, usize)>>,
     busy: bool,
     status: Arc<Mutex<Status>>,
+    versions: Slot<Vec<Published>>,
+    /// The version field was filled from the list once; later the author's text stays.
+    suggested: bool,
 }
 
 impl PublishApp {
@@ -262,10 +306,54 @@ impl PublishApp {
             counting: Arc::default(),
             busy: false,
             status: Arc::default(),
+            versions: Arc::default(),
+            suggested: false,
             game_dir,
         };
         app.list_folders();
+        app.load_versions();
         app
+    }
+
+    fn load_versions(&mut self) {
+        let Some(key) = self.key.clone() else { return };
+        let slot = self.versions.clone();
+        *slot.lock().unwrap() = None;
+        self.suggested = false;
+        std::thread::spawn(move || {
+            // shortcut: the adapter API has no version list, so this asks the Zentrale's
+            // action on api.php beside it; give the API its own route once a second client needs one.
+            let url = format!("{}?action=admin_mod_releases", mods::server().replace("adapter.php/v1", "api.php"));
+            let result = mods::post_json(&mods::agent(Duration::from_secs(15)), &url, Some(&key), &json!({}));
+            *slot.lock().unwrap() = Some(result.map(|v| published(&v)));
+        });
+    }
+
+    /// The version line under the field: the last five of this mod.
+    fn recent(&mut self, ui: &mut egui::Ui) {
+        let mod_id = self.mod_id.trim().to_string();
+        let slot = self.versions.lock().unwrap();
+        let text = match slot.as_ref() {
+            None if self.key.is_some() => {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                "Frage den Server nach Versionen".to_string()
+            }
+            None => "Mit Schlüssel stehen hier die letzten Versionen.".into(),
+            Some(Err(e)) => format!("Versionen nicht geladen: {e}"),
+            Some(Ok(list)) => {
+                let mine: Vec<&Published> = list.iter().filter(|p| p.mod_id == mod_id).collect();
+                if !self.suggested {
+                    self.suggested = true;
+                    if self.version.trim().is_empty() {
+                        self.version = next_version(mine.iter().map(|p| p.version.as_str())).unwrap_or_default();
+                    }
+                }
+                let date = |at: &str| at.get(..10).map(|d| format!("{}.{}.", &d[8..10], &d[5..7])).unwrap_or_default();
+                let shown: Vec<String> = mine.iter().take(5).map(|p| format!("{} {}, {}", p.version, p.channel, date(&p.at))).collect();
+                if shown.is_empty() { "Noch keine Version veröffentlicht.".into() } else { format!("Zuletzt: {}", shown.join(" · ")) }
+            }
+        };
+        ui.add(egui::Label::new(RichText::new(text).size(11.5).color(theme::DIM)).wrap());
     }
 
     fn list_folders(&mut self) {
@@ -351,13 +439,26 @@ impl PublishApp {
             for (label, value, hint) in [
                 ("AUBMP-Version", &mut self.base_label, "z. B. 2.1"),
                 ("Mod-ID", &mut self.mod_id, "wie in der Config"),
-                ("Kanal", &mut self.channel, "Test oder Stabil"),
-                ("Version", &mut self.version, "z. B. 0.2.0"),
             ] {
                 ui.label(label);
                 ui.add_enabled(!locked, egui::TextEdit::singleline(value).hint_text(hint).desired_width(320.0));
                 ui.end_row();
             }
+            ui.label("Kanal");
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.horizontal(|ui| {
+                    for name in ["Stabil", "Test"] {
+                        ui.selectable_value(&mut self.channel, name.to_string(), name);
+                    }
+                });
+            });
+            ui.end_row();
+            ui.label("Version");
+            ui.vertical(|ui| {
+                ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.version).hint_text("z. B. 0.2.0").desired_width(120.0));
+                self.recent(ui);
+            });
+            ui.end_row();
             ui.label("Hinweise");
             ui.add_enabled(!locked, egui::TextEdit::multiline(&mut self.notes).desired_rows(5).desired_width(320.0));
             ui.end_row();
@@ -368,6 +469,7 @@ impl PublishApp {
                     if ui.add_enabled(!locked, egui::Button::new("Ändern")).clicked() {
                         forget_key();
                         self.key = None;
+                        *self.versions.lock().unwrap() = None;
                     }
                 }
                 None => {
@@ -375,7 +477,10 @@ impl PublishApp {
                     if ui.add_enabled(!self.key_input.trim().is_empty(), egui::Button::new("Speichern")).clicked() {
                         let key = self.key_input.trim().to_string();
                         match store_key(&key) {
-                            Ok(()) => self.key = Some(key),
+                            Ok(()) => {
+                                self.key = Some(key);
+                                self.load_versions();
+                            }
                             Err(e) => self.status.lock().unwrap().result = Some(Err(e)),
                         }
                         self.key_input.clear();
@@ -460,10 +565,16 @@ impl eframe::App for PublishApp {
                 };
                 ui.label(RichText::new(text).color(color));
             }
-            let finished = s.result.is_some();
+            let finished = self.busy && s.result.is_some();
+            let published = matches!(s.result, Some(Ok(_)));
             drop(s);
             if finished {
                 self.busy = false;
+                if published {
+                    // Suggests the number after the one just published.
+                    self.version.clear();
+                    self.load_versions();
+                }
             }
         });
     }
@@ -486,6 +597,29 @@ pub fn run() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_version_follows_the_highest_published_one() {
+        let releases = json!({ "channels": [
+            { "mod_id": "Sub", "name": "Test", "versions": [
+                { "version": "0.1.10", "status": "published", "published_at": "2026-11-28 20:00:00" },
+                { "version": "0.2.0", "status": "draft", "published_at": null },
+            ]},
+            { "mod_id": "Sub", "name": "Stabil", "versions": [
+                { "version": "0.1.9", "status": "published", "published_at": "2026-11-29 01:00:00" },
+            ]},
+            { "mod_id": "Other", "name": "Test", "versions": [
+                { "version": "3.0", "status": "published", "published_at": "2026-11-27 00:00:00" },
+            ]},
+        ]});
+        let list = published(&releases);
+        let sub: Vec<&str> = list.iter().filter(|p| p.mod_id == "Sub").map(|p| p.version.as_str()).collect();
+        assert_eq!(sub, ["0.1.9", "0.1.10"], "newest first, drafts left out");
+        assert_eq!(list[0].channel, "Stabil");
+        assert_eq!(next_version(sub.into_iter()).as_deref(), Some("0.1.11"), "by number, not by date or text");
+        assert_eq!(next_version(["1.0-beta", "0.4"].into_iter()).as_deref(), Some("0.5"));
+        assert_eq!(next_version(std::iter::empty()), None);
+    }
 
     #[test]
     fn delta_uploads_only_what_aubmp_lacks() {
