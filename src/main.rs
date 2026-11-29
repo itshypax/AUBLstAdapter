@@ -1117,7 +1117,7 @@ impl AdapterApp {
             return;
         };
         let config_file = adapter::beside_exe(&self.config_path);
-        let folder = setup::mod_folder(&config_file).unwrap_or_else(|| plain(&config.mod_id));
+        let folder = self.config_mod().unwrap_or_default();
         egui::Grid::new("submod").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
             for (key, value) in [("Mod-Ordner", folder.clone()), ("Mod-ID", plain(&config.mod_id)), ("Config", config_file.display().to_string())] {
                 ui.label(RichText::new(key).color(theme::DIM));
@@ -1131,6 +1131,12 @@ impl AdapterApp {
                 shell_open(&dir.display().to_string());
             }
         });
+    }
+
+    /// The mod folder the dispatch config belongs to, which is what the game has to run.
+    fn config_mod(&self) -> Option<String> {
+        let config = self.config.as_ref()?;
+        Some(setup::mod_folder(&adapter::beside_exe(&self.config_path)).unwrap_or_else(|| plain(&config.mod_id)))
     }
 
     fn connection(&mut self, ui: &mut Ui) {
@@ -1203,6 +1209,13 @@ impl AdapterApp {
                         });
                     });
                 });
+        }
+
+        // The hub can't see which mod the game runs; a config of the other mod shows its vehicles.
+        if let Some(folder) = self.config_mod() {
+            ui.label(RichText::new(format!("Config für {folder}")).color(theme::DIM)).on_hover_text(format!(
+                "Die Leitstelle zeigt die Fahrzeuge von {folder}. Im Spiel muss derselbe Mod laufen. Die Config wählst du im Reiter Spiel."
+            ));
         }
 
         if let Some(url) = self.dispatch_url().filter(|_| connected) {
