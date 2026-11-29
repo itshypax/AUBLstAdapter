@@ -400,38 +400,6 @@ impl AdapterApp {
         self.session = Some(session);
     }
 
-    /// The game started a round in another mod than the config's. The server fixes a
-    /// session's mod and each config has its own sync file, so that mod's config needs a
-    /// new code; the held-back handshake then goes into its sync file.
-    fn poll_wrong_mod(&mut self) {
-        let Some(wrong) = self.shared.lock().unwrap().wrong_mod.take() else { return };
-        let old = self.config.as_ref().map(|c| plain(&c.mod_id)).unwrap_or_default();
-        // A mod that doesn't name itself is the one the submod builds on.
-        let running = wrong.running.unwrap_or_else(|| self.selected_channel().map_or_else(|| "AUBMP".into(), |c| c.base_folder));
-        let mods = Path::new(&self.game_dir).join("Mods");
-        let mod_id = |p: &Path| load_config(p).ok().map(|c| plain(&c.mod_id));
-        let Some(file) = setup::config_of_mod(&mods, &running, mod_id) else {
-            self.fail(format!("Im Spiel läuft {running}, die Config gehört zu {old}. Für {running} ist keine Config zu finden, bitte selbst wählen."));
-            if let Some(Err(e)) = self.session.as_ref().map(|s| s.handshake(&wrong.handshake)) {
-                self.fail(format!("Sync-Datei: {e}"));
-            }
-            return;
-        };
-        self.config_path = file.display().to_string();
-        write_setting(REG_CONFIG, &self.config_path);
-        self.reload_config();
-        self.disconnect();
-        self.request_token();
-        let Some(session) = &self.session else { return };
-        match session.handshake(&wrong.handshake) {
-            Ok(()) => self.note(
-                Level::Good,
-                &format!("Im Spiel läuft {running}, die Config gehörte zu {old}. Config umgestellt, neuer Code: {}", self.token),
-            ),
-            Err(e) => self.fail(format!("Sync-Datei: {e}")),
-        }
-    }
-
     fn disconnect(&mut self) {
         if let Some(s) = self.session.take() {
             s.stop.store(true, Ordering::Relaxed);
@@ -1563,7 +1531,6 @@ impl eframe::App for AdapterApp {
         }
         self.apply_update(false);
         self.poll_submod();
-        self.poll_wrong_mod();
         let rows = self.status_rows();
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
         ui.spacing_mut().button_padding = vec2(10.0, 5.0);
