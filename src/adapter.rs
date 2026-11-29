@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 pub const LOG_FILE: &str = "logfile.txt";
+const PREV_LOG_FILE: &str = "logfile.prev.txt";
 const MARKER: &str = "!LSTcmd::";
 const PLAYER_MARKER: &str = "advertising game info: players=";
 const LOG_LINES: usize = 1000;
@@ -693,10 +694,19 @@ fn trim_end_marker(path: &Path) -> io::Result<()> {
     file.set_len(marker_start)
 }
 
+/// Empties the game log, keeping its last content in `logfile.prev.txt` so players
+/// still have it for a bug report. An empty log leaves the previous copy alone.
+fn empty_log(log: &Path) -> io::Result<File> {
+    if log.metadata().is_ok_and(|m| m.len() > 0) {
+        let _ = std::fs::copy(log, log.with_file_name(PREV_LOG_FILE));
+    }
+    File::create(log)
+}
+
 /// Follows the game log and forwards what the mod reports, once per second.
 pub fn run_log_monitor(s: Session) {
     let log = s.game_dir.join(LOG_FILE);
-    if let Err(e) = File::create(&log) {
+    if let Err(e) = empty_log(&log) {
         s.fail(format!("Logdatei {} lässt sich nicht leeren: {e}", log.display()));
     }
     let mut pos = 0;
@@ -714,7 +724,7 @@ pub fn run_log_monitor(s: Session) {
         // position within a second. Emptying the log once the game is gone avoids
         // that; a closed game no longer writes to it.
         if was_running && !running {
-            match File::create(&log) {
+            match empty_log(&log) {
                 Ok(_) => {
                     pos = 0;
                     awaiting_handshake = true;
@@ -1119,6 +1129,19 @@ mod tests {
         let p = dir.join(name);
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn emptying_the_log_keeps_the_last_round() {
+        let log = temp(LOG_FILE);
+        let prev = log.with_file_name(PREV_LOG_FILE);
+        std::fs::write(&log, "round 1").unwrap();
+        empty_log(&log).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "round 1");
+        // A second emptying of the already empty log must not wipe the copy.
+        empty_log(&log).unwrap();
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "round 1");
     }
 
     #[test]
