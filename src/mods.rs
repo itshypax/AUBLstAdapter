@@ -306,7 +306,7 @@ pub fn plan(m: &Manifest, mods_dir: &Path, cache: &mut HashCache, trust: bool, p
     }
     let base_by_hash: HashMap<&str, &str> = m.base.iter().map(|e| (e.sha256.as_str(), e.path.as_str())).collect();
     let mut plan = Plan::default();
-    let mut base_wrong = 0;
+    let mut base_wrong = Vec::new();
     for (i, entry) in m.files.iter().enumerate() {
         progress(i, m.files.len());
         let target = join(&mod_dir, &entry.path);
@@ -320,15 +320,23 @@ pub fn plan(m: &Manifest, mods_dir: &Path, cache: &mut HashCache, trust: bool, p
                 let source = base_by_hash.get(entry.sha256.as_str()).map(|rel| join(&base_dir, rel));
                 match source.filter(|s| cache.hash(s, trust).is_ok_and(|h| h == entry.sha256)) {
                     Some(source) => plan.copy.push((source, entry.clone())),
-                    None => base_wrong += 1,
+                    None => base_wrong.push(base_by_hash.get(entry.sha256.as_str()).copied().unwrap_or(&entry.path)),
                 }
             }
         }
     }
-    if base_wrong > 0 {
+    if !base_wrong.is_empty() {
+        // Players report the message as is, so it has to name the files.
+        let mut names = base_wrong.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+        if base_wrong.len() > 5 {
+            names += &format!(" und {} weitere", base_wrong.len() - 5);
+        }
         return Err(format!(
-            "{} passt nicht: {base_wrong} Dateien fehlen oder weichen ab. Nötig ist {} {}.",
-            m.base_folder, m.base_folder, m.base_label
+            "{} passt nicht: {} Dateien fehlen oder weichen ab ({names}). Nötig ist {} {}.",
+            m.base_folder,
+            base_wrong.len(),
+            m.base_folder,
+            m.base_label
         ));
     }
     let wanted: HashSet<String> = m.files.iter().map(|e| e.path.to_lowercase()).collect();
@@ -773,6 +781,7 @@ mod tests {
         let mut cache = HashCache::load(game.join("cache.json"));
         let error = plan(&m, &mods, &mut cache, true, &|_, _| {}).unwrap_err();
         assert!(error.contains("Nötig ist AUBMP 2.1"), "{error}");
+        assert!(error.contains("(Maps/karte.e4m)"), "the player must see which file is off: {error}");
 
         let m = parse_manifest(&manifest(vec![file("Units/rtw.e4p", "rtw neu", "mod")])).unwrap();
         let plan = plan(&m, &mods, &mut cache, true, &|_, _| {}).unwrap();
