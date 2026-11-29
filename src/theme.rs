@@ -66,6 +66,8 @@ pub mod icon {
     pub const CARET_DOWN: &str = "\u{E136}";
     pub const WRENCH: &str = "\u{E5D4}";
     pub const SHIELD_CHECK: &str = "\u{E40C}";
+    pub const DOWNLOAD: &str = "\u{E20C}";
+    pub const REFRESH: &str = "\u{E036}";
 }
 
 pub fn with_icon(icon: &str, text: &str) -> String {

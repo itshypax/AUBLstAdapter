@@ -40,6 +40,7 @@ const SUBMOD_FOLDER: &str = "AUBMP Hypax Submod";
 const STEAM_VALIDATE: &str = "steam://validate/757210";
 /// Where the hub keeps logfile.txt of the last crash: the next game start overwrites the original.
 const CRASH_LOG: &str = "absturz-logfile.txt";
+const RECHECK: Duration = Duration::from_secs(15 * 60);
 const REPAIR_HINT: &str = "Prüft jede Datei neu, ohne gemerkte Hashes, und ersetzt, was abweicht.";
 
 struct Config {
@@ -123,7 +124,12 @@ struct AdapterApp {
     logo: Option<egui::TextureHandle>,
     background: Option<egui::TextureHandle>,
     update: Arc<Mutex<Option<update::Ready>>>,
+    update_busy: Arc<AtomicBool>,
+    // What the startup check finds installs on its own; later finds wait for a click.
+    update_auto: bool,
     update_waiting: bool,
+    /// When the hub and the catalog were last asked, for the next round and the hint.
+    checked: (Instant, String),
     // The hub always opens on the dispatch tab: running a round is what it's for.
     tab: Tab,
     game_cfg: Result<GameCfg, String>,
@@ -133,6 +139,7 @@ struct AdapterApp {
     // Submod tab. Everything that talks to the mod server runs in a thread, so the
     // dispatch tab never waits on it.
     catalog: Arc<Mutex<Option<Result<mods::Catalog, String>>>>,
+    catalog_busy: Arc<AtomicBool>,
     codes: Vec<String>,
     channel: String,
     code_input: Option<String>,
@@ -177,12 +184,16 @@ impl AdapterApp {
             logo,
             background,
             update: Arc::new(Mutex::new(None)),
+            update_busy: Arc::default(),
+            update_auto: false,
             update_waiting: false,
+            checked: (Instant::now(), String::new()),
             tab: Tab::Dispatch,
             game_cfg: Err(String::new()),
             settings: None,
             exe_info: None,
             catalog: Arc::default(),
+            catalog_busy: Arc::default(),
             codes: read_setting(REG_MOD_CODES, "").lines().map(str::to_string).filter(|c| !c.is_empty()).collect(),
             channel: read_setting(REG_MOD_CHANNEL, ""),
             code_input: None,
@@ -195,20 +206,48 @@ impl AdapterApp {
         app.check_game_dir();
         app.reload_config();
         app.auto_setup();
-        app.load_catalog();
-        let (shared, slot) = (app.shared.clone(), app.update.clone());
-        std::thread::spawn(move || *slot.lock().unwrap() = update::fetch(&shared));
+        app.check_updates();
+        app.update_auto = true;
         app
     }
 
-    /// A downloaded update goes in only while no session is open: the restart would drop it.
-    fn apply_update(&mut self) {
+    /// Asks GitHub for a new hub and the mod server for new submod versions.
+    fn check_updates(&mut self) {
+        self.load_catalog();
+        let idle = self.update.lock().unwrap().is_none() && !self.update_busy.swap(true, Ordering::SeqCst);
+        if idle {
+            self.update_auto = false;
+            let (shared, slot, busy) = (self.shared.clone(), self.update.clone(), self.update_busy.clone());
+            std::thread::spawn(move || {
+                *slot.lock().unwrap() = update::fetch(&shared);
+                busy.store(false, Ordering::SeqCst);
+            });
+        }
+        self.checked = (Instant::now(), chrono::Local::now().format("%H:%M").to_string());
+    }
+
+    /// Why a downloaded update can't go in right now: the restart would drop the session
+    /// or cut the submod download.
+    fn update_blocked(&self) -> Option<&'static str> {
+        if self.session.is_some() {
+            Some("wird nach dem Trennen installiert")
+        } else if self.job_running() {
+            Some("wird nach der Submod-Installation installiert")
+        } else {
+            None
+        }
+    }
+
+    fn apply_update(&mut self, clicked: bool) {
         let Some(ready) = self.update.lock().unwrap().clone() else { return };
         if self.session.is_some() {
             if !self.update_waiting {
                 self.note(Level::Info, &format!("Version {} geladen, wird nach dem Trennen installiert", ready.version));
                 self.update_waiting = true;
             }
+            return;
+        }
+        if self.update_blocked().is_some() || !(clicked || self.update_auto || self.update_waiting) {
             return;
         }
         *self.update.lock().unwrap() = None;
@@ -470,6 +509,8 @@ impl AdapterApp {
         };
         let wifi = if color == theme::GOOD_TEXT { icon::WIFI } else { icon::WIFI_OFF };
         let update = self.update_available();
+        let behind = self.versions_behind();
+        let hub_update = self.update.lock().unwrap().as_ref().map(|r| r.version.clone());
         let bar = ui.max_rect();
         ui.horizontal(|ui| {
             ui.set_min_height(bar.height());
@@ -491,8 +532,21 @@ impl AdapterApp {
                 let on = self.tab == tab;
                 let text = RichText::new(label).size(14.0).color(if on { theme::STRONG } else { theme::DIM });
                 let tab_label = ui.add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false));
-                if tab == Tab::Submod && update {
-                    ui.painter().circle_filled(tab_label.rect.right_top() + vec2(4.0, 2.0), 3.5, theme::ACCENT);
+                let badge = tab == Tab::Submod && update;
+                match behind.filter(|_| badge) {
+                    Some(n) => {
+                        let text = if n > 9 { "9+".to_string() } else { n.to_string() };
+                        let galley = ui.painter().layout_no_wrap(text, egui::FontId::new(10.0, theme::bold()), Color32::WHITE);
+                        let size = vec2((galley.size().x + 8.0).max(16.0), 16.0);
+                        let rect = egui::Rect::from_min_size(tab_label.rect.right_top() + vec2(3.0, -6.0), size);
+                        ui.painter().rect_filled(rect, 8.0, theme::ACCENT);
+                        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+                        ui.add_space(size.x);
+                    }
+                    None if badge => {
+                        ui.painter().circle_filled(tab_label.rect.right_top() + vec2(4.0, 2.0), 3.5, theme::ACCENT);
+                    }
+                    None => {}
                 }
                 let underline = if on { Some(theme::ACCENT) } else { tab_label.hovered().then_some(theme::BORDER) };
                 if let Some(color) = underline {
@@ -520,6 +574,20 @@ impl AdapterApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new(text).size(12.0).color(color));
                 ui.label(RichText::new(wifi).size(14.0).color(color));
+                if let Some(version) = hub_update {
+                    ui.add_space(6.0);
+                    let blocked = self.update_blocked();
+                    let (glyph, hover) = match blocked {
+                        Some(why) => (theme::DIM, format!("Version {version} ist geladen und {why}.")),
+                        None => (theme::GOOD, format!("Version {version} installieren. Der Hub startet neu.")),
+                    };
+                    let button = egui::Button::new(RichText::new(icon::DOWNLOAD).size(18.0).color(glyph))
+                        .frame_when_inactive(false)
+                        .min_size(vec2(36.0, 30.0));
+                    if ui.add(button).on_hover_text(hover).clicked() && blocked.is_none() {
+                        self.apply_update(true);
+                    }
+                }
             });
         });
     }
@@ -756,10 +824,17 @@ impl AdapterApp {
         });
     }
 
+    /// The last answer stays on screen while the server is asked again, unless it was an error.
     fn load_catalog(&self) {
-        let (slot, codes) = (self.catalog.clone(), self.codes.clone());
-        *slot.lock().unwrap() = None;
-        std::thread::spawn(move || *slot.lock().unwrap() = Some(mods::fetch_catalog(&mods::server(), &codes)));
+        let (slot, codes, busy) = (self.catalog.clone(), self.codes.clone(), self.catalog_busy.clone());
+        if matches!(*slot.lock().unwrap(), Some(Err(_))) {
+            *slot.lock().unwrap() = None;
+        }
+        busy.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            *slot.lock().unwrap() = Some(mods::fetch_catalog(&mods::server(), &codes));
+            busy.store(false, Ordering::SeqCst);
+        });
     }
 
     /// The channels of the first mod in the catalog. shortcut: one mod only, the server
@@ -784,6 +859,11 @@ impl AdapterApp {
             (Some(i), Some(c)) => i.version != c.version,
             _ => false,
         }
+    }
+
+    /// Versions published since the installed one; None when the server doesn't say.
+    fn versions_behind(&self) -> Option<usize> {
+        self.selected_channel()?.behind(&self.installed.as_ref()?.version)
     }
 
     fn job_running(&self) -> bool {
@@ -887,7 +967,12 @@ impl AdapterApp {
         let (text, action) = match &self.installed {
             None => (format!("Nicht installiert, neu ist {} ({size})", channel.version), Some("Installieren")),
             Some(i) if i.version != channel.version => {
-                (format!("Installiert {}, neu ist {} ({size} höchstens)", i.version, channel.version), Some("Aktualisieren"))
+                let news = match channel.behind(&i.version) {
+                    Some(1) => "1 neue Version, ".to_string(),
+                    Some(n) => format!("{n} neue Versionen, "),
+                    None => String::new(),
+                };
+                (format!("Installiert {}, neu ist {} ({news}{size} höchstens)", i.version, channel.version), Some("Aktualisieren"))
             }
             Some(i) => (format!("Installiert {}, aktuell", i.version), None),
         };
@@ -942,6 +1027,14 @@ impl AdapterApp {
             if ui.add_enabled(dir.is_dir(), egui::Button::new(with_icon(icon::FOLDER, "Mod-Ordner"))).clicked() {
                 shell_open(&dir.display().to_string());
             }
+            let busy = self.catalog_busy.load(Ordering::SeqCst) || self.update_busy.load(Ordering::SeqCst);
+            let check = egui::Button::new(with_icon(icon::REFRESH, "Nach Updates suchen"));
+            let hover = "Fragt den Server nach neuen Submod-Versionen und GitHub nach einem neuen Hub.";
+            if ui.add_enabled(!busy, check).on_hover_text(hover).clicked() {
+                self.check_updates();
+            }
+            let hint = if busy { "Suche …".to_string() } else { format!("Zuletzt geprüft {}", self.checked.1) };
+            ui.label(RichText::new(hint).size(11.0).color(theme::HINT));
         });
     }
 
@@ -1413,7 +1506,10 @@ impl eframe::App for AdapterApp {
                 self.keep_crash_log();
             }
         }
-        self.apply_update();
+        if self.checked.0.elapsed() >= RECHECK {
+            self.check_updates();
+        }
+        self.apply_update(false);
         self.poll_submod();
         let rows = self.status_rows();
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);

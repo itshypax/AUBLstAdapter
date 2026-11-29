@@ -26,7 +26,7 @@ fn newer(tag: &str, current: &str) -> bool {
     matches!((version(tag), version(current)), (Some(tag), Some(current)) if tag > current)
 }
 
-/// Runs once at startup: tidies up after the last update, then downloads a newer
+/// Runs at startup and every 15 minutes: tidies up after the last update, then downloads a newer
 /// release next to the exe. Failures only go to error.log, offline is normal.
 pub fn fetch(shared: &Mutex<Shared>) -> Option<Ready> {
     let exe = std::env::current_exe().ok()?;

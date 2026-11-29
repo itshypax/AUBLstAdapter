@@ -489,6 +489,15 @@ pub struct Channel {
     pub notes: String,
     pub published_at: String,
     pub download_bytes: u64,
+    /// Every published version, newest first; empty from a server before 2026-11-29.
+    pub versions: Vec<String>,
+}
+
+impl Channel {
+    /// How many versions came out after `installed`, if the server lists it.
+    pub fn behind(&self, installed: &str) -> Option<usize> {
+        self.versions.iter().position(|v| v == installed)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -515,6 +524,7 @@ pub fn parse_catalog(v: &Value) -> Catalog {
                 notes: text(&ver["notes"]),
                 published_at: text(&ver["published_at"]),
                 download_bytes: ver["download_bytes"].as_u64().unwrap_or(0),
+                versions: c["versions"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             });
         }
     }
@@ -804,5 +814,20 @@ mod tests {
         assert_eq!(catalog.channels.len(), 1);
         assert_eq!(catalog.channels[0].download_bytes, 5);
         assert_eq!(catalog.unknown_codes, ["X"]);
+    }
+
+    #[test]
+    fn a_channel_counts_the_versions_since_the_installed_one() {
+        let v = json!({ "mods": [{ "mod_id": "SUB", "channels": [
+            { "name": "Stabil", "version": { "version": "1.2", "folder": "Sub" }, "versions": ["1.2", "1.1", "1.0"] },
+            { "name": "Alt", "version": { "version": "1.2", "folder": "Sub" } },
+        ]}] });
+        let catalog = parse_catalog(&v);
+        let (stable, old_server) = (&catalog.channels[0], &catalog.channels[1]);
+        assert_eq!(stable.behind("1.0"), Some(2));
+        assert_eq!(stable.behind("1.2"), Some(0));
+        // Withdrawn or from another channel: the count is unknown, the tab shows a dot.
+        assert_eq!(stable.behind("0.9"), None);
+        assert_eq!(old_server.behind("1.0"), None);
     }
 }
