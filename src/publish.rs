@@ -83,6 +83,19 @@ pub fn delta(mod_dir: &Path, base_dir: &Path, cache: &mut HashCache, progress: &
     Ok(d)
 }
 
+/// Where players install: the working copy "X WIP" ships as "X".
+fn default_target(folder: &str) -> String {
+    folder.strip_suffix(" WIP").unwrap_or(folder).to_string()
+}
+
+/// The mod name in e4mod.info when it still says WIP, which players would see in the game.
+fn wip_name(mod_dir: &Path) -> Option<String> {
+    let text = crate::gamecfg::decode(&fs::read(mod_dir.join("e4mod.info")).ok()?).ok()?;
+    let start = text.find("<mod name=\"")? + "<mod name=\"".len();
+    let name = &text[start..start + text[start..].find('"')?];
+    name.to_lowercase().contains("wip").then(|| name.to_string())
+}
+
 pub fn manifest_json(d: &Delta, folder: &str, base_folder: &str, base_label: &str) -> Value {
     let entry = |e: &Entry, origin: bool| {
         let mut v = json!({ "path": e.path, "size": e.size, "sha256": e.sha256 });
@@ -275,6 +288,9 @@ struct PublishApp {
     game_dir: String,
     folders: Vec<String>,
     folder: String,
+    /// The folder name in the manifest, so players never get the working copy's name.
+    target: String,
+    wip_name: Option<String>,
     base_folder: String,
     base_label: String,
     mod_id: String,
@@ -295,9 +311,12 @@ struct PublishApp {
 impl PublishApp {
     fn new() -> Self {
         let game_dir = read_setting(REG_GAME_DIR, "");
+        let folder = read_setting("PublishFolder", "AUBMP Hypax Submod");
         let mut app = PublishApp {
             folders: Vec::new(),
-            folder: read_setting("PublishFolder", "AUBMP Hypax Submod"),
+            target: read_setting("PublishTarget", &default_target(&folder)),
+            wip_name: wip_name(&Path::new(&game_dir).join("Mods").join(&folder)),
+            folder,
             base_folder: read_setting("PublishBase", "AUBMP"),
             base_label: read_setting("PublishBaseLabel", ""),
             mod_id: read_setting("PublishModId", "AUBMP_Hypax_Submod"),
@@ -399,13 +418,14 @@ impl PublishApp {
             channel: self.channel.trim().into(),
             version: self.version.trim().into(),
             notes: self.notes.trim().into(),
-            manifest: manifest_json(d, &self.folder, &self.base_folder, self.base_label.trim()),
+            manifest: manifest_json(d, self.target.trim(), &self.base_folder, self.base_label.trim()),
             mod_dir: self.mods_dir().join(&self.folder),
         };
         let files = d.upload.clone();
         drop(guard);
         for (name, value) in [
             ("PublishFolder", &self.folder),
+            ("PublishTarget", &self.target),
             ("PublishBase", &self.base_folder),
             ("PublishBaseLabel", &self.base_label),
             ("PublishModId", &self.mod_id),
@@ -440,6 +460,9 @@ impl PublishApp {
                 });
                 ui.end_row();
             }
+            ui.label("Zielordner bei Spielern");
+            ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.target).hint_text("Ordner unter Mods").desired_width(320.0));
+            ui.end_row();
             for (label, value, hint) in [
                 ("AUBMP-Version", &mut self.base_label, "z. B. 2.1"),
                 ("Mod-ID", &mut self.mod_id, "wie in der Config"),
@@ -493,9 +516,25 @@ impl PublishApp {
             });
             ui.end_row();
         });
+        if self.folder != before.0 {
+            self.target = default_target(&self.folder);
+            self.wip_name = wip_name(&self.mods_dir().join(&self.folder));
+        }
         if (self.folder.clone(), self.base_folder.clone()) != before {
             *self.delta.lock().unwrap() = None;
         }
+        if let Some(name) = &self.wip_name {
+            let text = format!("In e4mod.info heißt der Mod „{name}“. So sehen ihn die Spieler, vor dem Veröffentlichen WIP aus dem Namen nehmen.");
+            ui.label(RichText::new(text).color(theme::BAD_TEXT));
+        }
+        if !self.target_ok() {
+            ui.label(RichText::new("Der Zielordner muss ein gültiger Ordnername sein und darf nicht die Basis sein.").color(theme::BAD_TEXT));
+        }
+    }
+
+    fn target_ok(&self) -> bool {
+        let t = self.target.trim();
+        mods::folder_name(t) && !t.eq_ignore_ascii_case(&self.base_folder)
     }
 
     fn summary(&mut self, ui: &mut egui::Ui) {
@@ -544,6 +583,7 @@ impl eframe::App for PublishApp {
             let ready = has_delta
                 && self.key.is_some()
                 && !self.busy
+                && self.target_ok()
                 && [&self.version, &self.channel, &self.mod_id, &self.base_label].iter().all(|v| !v.trim().is_empty());
             ui.horizontal(|ui| {
                 let can_compute = !self.busy && !computing && self.folder != self.base_folder;
@@ -626,6 +666,26 @@ mod tests {
     }
 
     #[test]
+    fn the_working_copy_ships_under_its_release_folder() {
+        assert_eq!(default_target("AUBMP Hypax Submod WIP"), "AUBMP Hypax Submod");
+        assert_eq!(default_target("AUBMP Hypax Submod"), "AUBMP Hypax Submod");
+        assert_eq!(default_target("WIP Tools"), "WIP Tools", "only the suffix");
+
+        let root = std::env::temp_dir().join(format!("aublst-wip-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let info = |name: &str| {
+            let text = format!("<e4mod>\n    <mod name=\"{name}\" author=\"hypax\" major=\"1\"/>\n</e4mod>");
+            let bytes: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            fs::write(root.join("e4mod.info"), bytes).unwrap();
+        };
+        info("Auenburg Hypax Submod WIP");
+        assert_eq!(wip_name(&root).as_deref(), Some("Auenburg Hypax Submod WIP"));
+        info("Auenburg Hypax Submod");
+        assert_eq!(wip_name(&root), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn delta_uploads_only_what_aubmp_lacks() {
         let root = std::env::temp_dir().join(format!("aublst-publish-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -660,7 +720,7 @@ mod tests {
         );
 
         let m = mods::parse_manifest(&{
-            let mut v = manifest_json(&d, "Sub", "AUBMP", "2.1");
+            let mut v = manifest_json(&d, "Sub Release", "AUBMP", "2.1");
             // The server adds the links before a hub sees the manifest.
             for f in v["files"].as_array_mut().unwrap() {
                 if f["origin"] == "mod" {
@@ -671,6 +731,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(m.files.iter().filter(|f| f.origin == Origin::Base).count(), 2);
+        assert_eq!(m.folder, "Sub Release", "players install where the manifest says, not where it was built");
         assert_eq!(m.keep, KEEP);
         fs::remove_dir_all(&root).unwrap();
     }

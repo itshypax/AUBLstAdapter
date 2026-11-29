@@ -111,7 +111,7 @@ fn value_span(text: &str, name: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-fn decode(bytes: &[u8]) -> Result<String, String> {
+pub fn decode(bytes: &[u8]) -> Result<String, String> {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => {
             let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();

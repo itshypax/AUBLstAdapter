@@ -210,7 +210,7 @@ pub struct Manifest {
     pub keep: Vec<String>,
 }
 
-fn folder_name(name: &str) -> bool {
+pub fn folder_name(name: &str) -> bool {
     safe_rel(name) && !name.contains('/')
 }
 
