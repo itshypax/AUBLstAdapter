@@ -885,11 +885,13 @@ impl AdapterApp {
 
     /// The channels of the first mod in the catalog. shortcut: one mod only, the server
     /// knows just the submod today; list them side by side once there is a second.
+    /// The submod's old mod id sorts before AUBPlus and may keep channels, so it's skipped.
     fn channels(&self) -> Vec<mods::Channel> {
         let catalog = self.catalog.lock().unwrap();
         let Some(Ok(catalog)) = catalog.as_ref() else { return Vec::new() };
-        let first = catalog.channels.first().map(|c| c.mod_id.clone()).unwrap_or_default();
-        catalog.channels.iter().filter(|c| c.mod_id == first).cloned().collect()
+        let current: Vec<_> = catalog.channels.iter().filter(|c| !mods::renamed_away(&c.folder)).collect();
+        let first = current.first().map(|c| c.mod_id.clone()).unwrap_or_default();
+        current.into_iter().filter(|c| c.mod_id == first).cloned().collect()
     }
 
     /// The chosen channel, else the one with the newest version: a tester who just
@@ -946,7 +948,7 @@ impl AdapterApp {
         }
         let stale = self.installed_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
         if stale && let Some(channel) = self.selected_channel() {
-            self.installed = mods::installed(&Path::new(&self.game_dir).join("Mods").join(&channel.folder));
+            self.installed = mods::installed_in(&Path::new(&self.game_dir).join("Mods"), &channel.folder);
             self.installed_checked = Some(Instant::now());
         }
     }

@@ -280,15 +280,29 @@ pub fn installed(mod_dir: &Path) -> Option<Installed> {
     Some(Installed { version: v["version"].as_str()?.to_string(), channel: v["channel"].as_str().unwrap_or_default().to_string() })
 }
 
-/// Renames an installed mod folder to `folder` when RENAMED says it had another name.
+/// The installed version in `folder`, or in the folder it had before RENAMED, which the next
+/// install moves; otherwise the hub would offer a full install instead of the update.
+pub fn installed_in(mods_dir: &Path, folder: &str) -> Option<Installed> {
+    installed(&mods_dir.join(folder)).or_else(|| installed(&old_folder(mods_dir, folder)?))
+}
+
+/// A catalog entry still pointing at a folder name the mod gave up.
+pub fn renamed_away(folder: &str) -> bool {
+    RENAMED.iter().any(|(old, _)| old.eq_ignore_ascii_case(folder))
+}
+
 /// Only a folder the hub installed (with MARKER): the author's own copies stay put.
+fn old_folder(mods_dir: &Path, folder: &str) -> Option<PathBuf> {
+    RENAMED.iter().filter(|(_, n)| n.eq_ignore_ascii_case(folder)).map(|(o, _)| mods_dir.join(o)).find(|o| o.join(MARKER).is_file())
+}
+
+/// Renames an installed mod folder to `folder` when RENAMED says it had another name.
 pub fn move_renamed(mods_dir: &Path, folder: &str) -> Result<(), String> {
     let new = mods_dir.join(folder);
     if new.exists() {
         return Ok(());
     }
-    let old = RENAMED.iter().filter(|(_, n)| n.eq_ignore_ascii_case(folder)).map(|(o, _)| mods_dir.join(o)).find(|o| o.join(MARKER).is_file());
-    let Some(old) = old else { return Ok(()) };
+    let Some(old) = old_folder(mods_dir, folder) else { return Ok(()) };
     fs::rename(&old, &new).map_err(|e| {
         format!("{} lässt sich nicht in {folder} umbenennen ({e}). Bitte EM4 schließen und den Hub nicht aus diesem Ordner starten.", old.display())
     })
@@ -935,7 +949,10 @@ mod tests {
         move_renamed(&mods, "AUBPlus").unwrap();
         assert!(!mods.join("AUBPlus").exists());
 
+        assert_eq!(installed_in(&mods, "AUBPlus"), None);
         put(&mods, &format!("AUBMP Hypax Submod/{MARKER}"), r#"{"version":"0.1.9"}"#);
+        assert_eq!(installed_in(&mods, "AUBPlus").map(|i| i.version).as_deref(), Some("0.1.9"), "the update is offered before the move");
+        assert!(renamed_away("aubmp hypax submod") && !renamed_away("AUBPlus"));
         move_renamed(&mods, "aubplus").unwrap();
         assert_eq!(read(&mods, "aubplus/4_LST/AUBMP.cfg").as_deref(), Some("{}"));
         assert!(!mods.join("AUBMP Hypax Submod").exists());
