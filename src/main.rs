@@ -1038,7 +1038,9 @@ impl AdapterApp {
         };
         let lock = self.submod_lock(&channel);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(text).color(theme::TEXT));
+            // The button keeps its room, a long line wraps instead of running under it.
+            let room = vec2(ui.available_width() - 150.0, 0.0);
+            ui.allocate_ui(room, |ui| ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT)).wrap()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match action {
                 Some(action) => {
                     let label = RichText::new(action).size(14.0).color(theme::ON_PRIMARY);
