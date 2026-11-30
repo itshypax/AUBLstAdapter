@@ -303,8 +303,17 @@ pub fn move_renamed(mods_dir: &Path, folder: &str) -> Result<(), String> {
         return Ok(());
     }
     let Some(old) = old_folder(mods_dir, folder) else { return Ok(()) };
-    fs::rename(&old, &new).map_err(|e| {
-        format!("{} lässt sich nicht in {folder} umbenennen ({e}). Bitte EM4 schließen und den Hub nicht aus diesem Ordner starten.", old.display())
+    // Any open file inside blocks the rename; a virus scanner lets go after a moment.
+    let mut result = fs::rename(&old, &new);
+    for _ in 0..10 {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        result = fs::rename(&old, &new);
+    }
+    result.map_err(|e| {
+        format!("{} ließ sich nicht umbenennen ({e}), {folder} ist deshalb neu angelegt. Den alten Ordner kannst du löschen.", old.display())
     })
 }
 
@@ -660,7 +669,8 @@ pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathB
         // Started by double-click from the mod's 4_LST, the hub's working directory would
         // keep Windows from renaming the folder.
         let _ = std::env::set_current_dir(&game_dir);
-        move_renamed(&mods_dir, &manifest.folder)?;
+        // Still blocked, the folder is installed fresh and the old one stays where it is.
+        let note = move_renamed(&mods_dir, &manifest.folder).err();
         let old = installed(&mods_dir.join(&manifest.folder)).map(|i| i.version).unwrap_or_default();
         let mut cache = HashCache::load(cache_file);
         let checked = |i: usize, n: usize| set("Prüfe Dateien", i as u64, n as u64);
@@ -671,7 +681,7 @@ pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathB
         let result = apply(&manifest, &plan, &game_dir, &old, &mut cache, &mut fetch, &|d, t| set("Lade und kopiere", d, t));
         let _ = cache.save();
         result?;
-        Ok(if plan.is_empty() && trust {
+        let done = if plan.is_empty() && trust {
             format!("{} {} ist schon aktuell", channel.mod_name, manifest.version)
         } else if plan.is_empty() {
             format!("{} {} geprüft, alles in Ordnung", channel.mod_name, manifest.version)
@@ -685,6 +695,10 @@ pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathB
                 manifest.base_folder,
                 plan.delete.len()
             )
+        };
+        Ok(match note {
+            Some(note) => format!("{done}. {note}"),
+            None => done,
         })
     })();
     job.lock().unwrap().result = Some(result);
@@ -967,6 +981,20 @@ mod tests {
         put(&mods, &format!("AUBMP Hypax Submod/{MARKER}"), "{}");
         move_renamed(&mods, "AUBPlus").unwrap();
         assert!(mods.join("AUBMP Hypax Submod").is_dir());
+        fs::remove_dir_all(mods.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_file_keeps_the_folder_in_place() {
+        let mods = temp("held").join("Mods");
+        put(&mods, &format!("AUBMP Hypax Submod/{MARKER}"), "{}");
+        put(&mods, "AUBMP Hypax Submod/Map/map.dds", "x");
+        let held = fs::File::open(mods.join(r"AUBMP Hypax Submod\Map\map.dds")).unwrap();
+        let err = move_renamed(&mods, "AUBPlus").unwrap_err();
+        assert!(err.contains("os error 5"), "{err}");
+        assert!(mods.join("AUBMP Hypax Submod").is_dir() && !mods.join("AUBPlus").exists());
+        drop(held);
         fs::remove_dir_all(mods.parent().unwrap()).unwrap();
     }
 }
