@@ -298,8 +298,9 @@ impl Plan {
     }
 }
 
-/// What has to happen to turn the mod folder into `m`. Files matching `keep` (saves,
-/// the dispatch config with its own server) are only written when missing.
+/// What has to happen to turn the mod folder into `m`. Files matching `keep` are only
+/// written when missing, except a dispatch config: that one is renewed and keeps the
+/// player's server (see `carry_server`).
 pub fn plan(m: &Manifest, mods_dir: &Path, cache: &mut HashCache, trust: bool, progress: &dyn Fn(usize, usize)) -> Result<Plan, String> {
     let (mod_dir, base_dir) = (mods_dir.join(&m.folder), mods_dir.join(&m.base_folder));
     if !base_dir.is_dir() {
@@ -315,7 +316,8 @@ pub fn plan(m: &Manifest, mods_dir: &Path, cache: &mut HashCache, trust: bool, p
             continue;
         }
         let target = join(&mod_dir, &entry.path);
-        if target.is_file() && (matches_any(&m.keep, &entry.path) || cache.hash(&target, trust).is_ok_and(|h| h == entry.sha256)) {
+        let kept = matches_any(&m.keep, &entry.path) && !is_config(&entry.path);
+        if target.is_file() && (kept || cache.hash(&target, trust).is_ok_and(|h| h == entry.sha256)) {
             plan.unchanged += 1;
             continue;
         }
@@ -347,6 +349,23 @@ pub fn plan(m: &Manifest, mods_dir: &Path, cache: &mut HashCache, trust: bool, p
     let wanted: HashSet<String> = m.files.iter().map(|e| e.path.to_lowercase()).collect();
     plan.delete = walk(&mod_dir).into_iter().filter(|rel| !wanted.contains(&rel.to_lowercase()) && !matches_any(&m.keep, rel)).collect();
     Ok(plan)
+}
+
+/// A config kept as it was keeps its vehicles and their names, so the dispatch
+/// showed vehicles of a mod version long gone.
+fn is_config(rel: &str) -> bool {
+    rel.to_lowercase().ends_with(".cfg")
+}
+
+/// Puts the server of the player's config at `old` into the new config at `new`.
+/// Everything else in it is the release's.
+fn carry_server(old: &Path, new: &Path) -> Result<(), String> {
+    let read = |p: &Path| -> Option<Value> { serde_json::from_str(fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok() };
+    let Some(server) = read(old).map(|v| v["server_path"].clone()).filter(Value::is_string) else { return Ok(()) };
+    let Some(mut config) = read(new).filter(|v| v.is_object() && v["server_path"] != server) else { return Ok(()) };
+    config["server_path"] = server;
+    let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    fs::write(new, text).map_err(|e| format!("Schreiben {}: {e}", new.display()))
 }
 
 /// Fetches one file into the writer. Tests hand in files from memory.
@@ -446,6 +465,11 @@ pub fn apply(
         if !ok {
             let _ = fs::remove_file(&temp);
             return Err(written.err().unwrap_or_else(|| format!("{} kam beschädigt an, nichts ersetzt", entry.path)));
+        }
+        if is_config(&entry.path) && matches_any(&m.keep, &entry.path) && target.is_file() {
+            // Remembered below under the release's hash, so the next check doesn't fetch
+            // it again; a repair ignores the cache and renews it once more.
+            carry_server(&target, &temp).inspect_err(|_| drop(fs::remove_file(&temp)))?;
         }
         set_aside(&entry.path)?;
         fs::rename(&temp, &target).map_err(|e| err("Ersetzen", &target, e))?;
@@ -742,6 +766,7 @@ mod tests {
 
     #[test]
     fn install_copies_downloads_backs_up_and_deletes() {
+        const NEW_CFG: &str = r#"{"server_path":"https://game/api.php","name":"1-RTW-1"}"#;
         let game = temp("install");
         let mods = game.join("Mods");
         put(&mods.join("AUBMP"), "Maps/karte.e4m", "karte");
@@ -751,7 +776,7 @@ mod tests {
         put(&sub, "Units/rtw.e4p", "rtw alt");
         put(&sub, "Units/weg.txt", "alt");
         put(&sub, "Save/spiel.sav", "meins");
-        put(&sub, "4_LST/AUBMP.cfg", "eigener server_path");
+        put(&sub, "4_LST/AUBMP.cfg", r#"{"server_path":"https://eigen/api.php","name":"1-RTW-A"}"#);
         put(&sub, "LST.sync", "läuft");
         fs::write(sub.join(MARKER), r#"{"version":"1.0"}"#).unwrap();
         // A backup of the mod's own scripts must survive, an old one of the hub must not.
@@ -763,17 +788,17 @@ mod tests {
             file("Units/rtw.e4p", "rtw neu", "mod"),
             file("Units/neu.txt", "neu", "mod"),
             file("Save/spiel.sav", "vorgabe", "mod"),
-            file("4_LST/AUBMP.cfg", "vorgabe", "mod"),
+            file("4_LST/AUBMP.cfg", NEW_CFG, "mod"),
         ]))
         .unwrap();
         let mut cache = HashCache::load(game.join("cache.json"));
         let plan = plan(&m, &mods, &mut cache, true, &|_, _| {}).unwrap();
         assert_eq!(plan.copy.len(), 1);
-        assert_eq!(plan.download.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["Units/rtw.e4p", "Units/neu.txt"]);
+        assert_eq!(plan.download.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["Units/rtw.e4p", "Units/neu.txt", "4_LST/AUBMP.cfg"]);
         assert_eq!(plan.delete, ["Units/weg.txt"]);
-        assert_eq!(plan.unchanged, 2, "save and config of the player stay");
+        assert_eq!(plan.unchanged, 1, "the save of the player stays");
 
-        let served: HashMap<String, &str> = [("rtw neu"), ("neu")].into_iter().map(|t| (sha(t), t)).collect();
+        let served: HashMap<String, &str> = [("rtw neu"), ("neu"), (NEW_CFG)].into_iter().map(|t| (sha(t), t)).collect();
         let mut fetch = |e: &Entry, out: &mut dyn Write| out.write_all(served[&e.sha256].as_bytes()).map_err(|e| e.to_string());
         apply(&m, &plan, &game, "1.0", &mut cache, &mut fetch, &|_, _| {}).unwrap();
 
@@ -782,7 +807,8 @@ mod tests {
         assert_eq!(read(&sub, "Units/neu.txt").as_deref(), Some("neu"));
         assert_eq!(read(&sub, "Units/weg.txt"), None);
         assert_eq!(read(&sub, "Save/spiel.sav").as_deref(), Some("meins"));
-        assert_eq!(read(&sub, "4_LST/AUBMP.cfg").as_deref(), Some("eigener server_path"));
+        let cfg: Value = serde_json::from_str(&read(&sub, "4_LST/AUBMP.cfg").unwrap()).unwrap();
+        assert_eq!(cfg, json!({"server_path": "https://eigen/api.php", "name": "1-RTW-1"}), "new vehicles, own server");
         assert_eq!(read(&sub, "LST.sync").as_deref(), Some("läuft"));
         let backup = game.join("Backups/Sub/1.0");
         assert_eq!(read(&backup, "Units/rtw.e4p").as_deref(), Some("rtw alt"));
