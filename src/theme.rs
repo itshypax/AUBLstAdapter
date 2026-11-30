@@ -82,10 +82,6 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
-pub fn light() -> FontFamily {
-    FontFamily::Name("light".into())
-}
-
 /// egui draws the bar's text in the selection stroke, which is dark for the white
 /// selection and vanishes on the empty part of the bar; blue and white read on both.
 pub fn progress(share: f32, text: impl Into<String>) -> egui::ProgressBar {
@@ -129,8 +125,8 @@ pub fn fonts() -> FontDefinitions {
     };
     let regular = load("segoe", "segoeui.ttf");
     let bold = load("segoe-semibold", "seguisb.ttf");
-    // The wordmark's two weights, as in the frontend's top bar (700 and 300).
-    let wordmark = [("bold", load("segoe-bold", "segoeuib.ttf")), ("light", load("segoe-light", "segoeuil.ttf"))];
+    // The wordmark's weight, as in the frontend's top bar (700).
+    let wordmark = [("bold", load("segoe-bold", "segoeuib.ttf"))];
 
     let mut proportional = fonts.families[&FontFamily::Proportional].clone();
     proportional.splice(0..0, regular);

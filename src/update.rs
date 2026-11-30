@@ -11,6 +11,9 @@ use serde_json::Value;
 use crate::adapter::{Level, Shared, log_error};
 
 const LATEST: &str = "https://api.github.com/repos/itshypax/AUBLstAdapter/releases/latest";
+pub const EXE_NAME: &str = "AUBPlusHub.exe";
+/// Names the hub had before; a self-update keeps the file name, so the new version renames itself.
+const OLD_NAMES: [&str; 3] = ["AUBLstHub.exe", "AUBLstAdapter.exe", "emlst-adapter.exe"];
 
 #[derive(Clone)]
 pub struct Ready {
@@ -101,6 +104,33 @@ fn swap(exe: &Path, new: &Path) -> io::Result<()> {
     })
 }
 
+/// Under an old name: renames the exe to EXE_NAME and starts it there, true when the caller
+/// should exit. Windows keeps reporting the old path to a renamed running exe, hence the restart.
+pub fn take_new_name() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    let Some(new) = renamed(&exe) else { return false };
+    // The previous version's leftover moves along, so the restarted hub still cleans it up.
+    let _ = fs::rename(exe.with_extension("old"), new.with_extension("old"));
+    if fs::rename(&exe, &new).is_err() {
+        return false;
+    }
+    let started = std::process::Command::new(&new).args(std::env::args_os().skip(1)).spawn().is_ok();
+    if !started {
+        let _ = fs::rename(&new, &exe);
+    }
+    started
+}
+
+/// Where an exe under an old name should go: beside it, unless something already sits there.
+fn renamed(exe: &Path) -> Option<PathBuf> {
+    let name = exe.file_name()?.to_str()?;
+    let new = exe.with_file_name(EXE_NAME);
+    (OLD_NAMES.iter().any(|old| old.eq_ignore_ascii_case(name)) && !new.exists()).then_some(new)
+}
+
 /// Puts the new exe in place and starts it; the caller exits right after.
 pub fn install(ready: &Ready) -> io::Result<()> {
     let exe = std::env::current_exe()?;
@@ -141,6 +171,12 @@ mod tests {
         // Without a downloaded file the current exe must stay where it is.
         assert!(swap(&exe, &new).is_err());
         assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+
+        assert_eq!(renamed(&exe), Some(dir.join(EXE_NAME)));
+        assert_eq!(renamed(&dir.join("aublsthub.exe")), Some(dir.join(EXE_NAME)));
+        assert_eq!(renamed(&dir.join("Mein Hub.exe")), None);
+        fs::write(dir.join(EXE_NAME), "").unwrap();
+        assert_eq!(renamed(&exe), None, "a hub already under the new name stays untouched");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

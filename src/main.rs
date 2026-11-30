@@ -31,11 +31,11 @@ const REG_MOD_CHANNEL: &str = "ModChannel";
 const DEFAULT_GAME_DIR: &str = r"C:\Program Files\sixteentons entertainment\Emergency4";
 const DEFAULT_SYNC_FILE: &str = "input.txt";
 const BIG_BUTTON: Vec2 = vec2(150.0, 40.0);
-const LOGO: &[u8] = include_bytes!("../assets/aublst.png");
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
 // The submod's multiplayer loading screen (UI/Game/Loading/bg_multiplayer.dds).
 const BACKGROUND: &[u8] = include_bytes!("../assets/background.png");
 const EM4P: &str = "https://github.com/annabelsandford/em4_mem_patch";
-const SUBMOD_FOLDER: &str = "AUBMP Hypax Submod";
+const SUBMOD_FOLDER: &str = "AUBPlus";
 // From steamapps\appmanifest_757210.acf and the game's steam_appid.txt.
 const STEAM_VALIDATE: &str = "steam://validate/757210";
 /// Where the hub keeps logfile.txt of the last crash: the next game start overwrites the original.
@@ -557,7 +557,7 @@ impl AdapterApp {
         let bar = ui.max_rect();
         ui.horizontal(|ui| {
             ui.set_min_height(bar.height());
-            // The wordmark as in the AUBLst frontend's top bar: logo, "AUB" bold, "LST" light and dim.
+            // Built like the AUBLst frontend's wordmark: logo, name bold, the "+" in the logo's red.
             if let Some(logo) = &self.logo {
                 ui.add(egui::Image::from_texture((logo.id(), vec2(26.0, 26.0))).corner_radius(4));
             }
@@ -567,8 +567,8 @@ impl AdapterApp {
                     let text = RichText::new(text).size(17.0).family(family).extra_letter_spacing(0.5).color(color);
                     egui::Label::new(text).selectable(false)
                 };
-                ui.add(mark("AUB", theme::bold(), theme::STRONG));
-                ui.add(mark("LST", theme::light(), theme::DIM));
+                ui.add(mark("Auenburg", theme::bold(), theme::STRONG));
+                ui.add(mark("+", theme::bold(), theme::ACCENT));
             });
             ui.add_space(24.0);
             for (tab, label) in [(Tab::Dispatch, "Leitstelle"), (Tab::Submod, "Submod"), (Tab::Game, "Spiel")] {
@@ -936,6 +936,11 @@ impl AdapterApp {
             }
             self.job_result = Some(result);
             self.installed_checked = None;
+            if let Some(moved) = mods::moved_path(Path::new(&self.config_path)) {
+                self.config_path = moved.display().to_string();
+                write_setting(REG_CONFIG, &self.config_path);
+                self.reload_config();
+            }
             // A fresh install brings its dispatch config; take it if none is chosen yet.
             self.auto_setup();
         }
@@ -1667,11 +1672,14 @@ impl Drop for AdapterApp {
 }
 
 fn main() -> eframe::Result {
+    if update::take_new_name() {
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--publish") {
         return publish::run();
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("AUBLst Hub")
+        .with_title("Auenburg+ Hub")
         .with_decorations(false)
         .with_inner_size([960.0, 600.0])
         .with_min_inner_size([820.0, 520.0]);

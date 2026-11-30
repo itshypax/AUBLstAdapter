@@ -33,6 +33,9 @@ pub const LOCAL_ONLY: &[&str] = &[
     "Scripts/**/*.py",
     "Scripts/Source/**",
 ];
+/// Mod folders that got a new name, (old, new). An update moves the player's copy over,
+/// so only what changed is loaded.
+const RENAMED: &[(&str, &str)] = &[("AUBMP Hypax Submod", "AUBPlus")];
 /// Inside a backup folder the hub made, so pruning never touches backups of the mod's own scripts.
 const BACKUP_MARK: &str = "aublst-hub-backup.txt";
 const TEMP_SUFFIX: &str = ".aublst-tmp";
@@ -277,6 +280,29 @@ pub fn installed(mod_dir: &Path) -> Option<Installed> {
     Some(Installed { version: v["version"].as_str()?.to_string(), channel: v["channel"].as_str().unwrap_or_default().to_string() })
 }
 
+/// Renames an installed mod folder to `folder` when RENAMED says it had another name.
+/// Only a folder the hub installed (with MARKER): the author's own copies stay put.
+pub fn move_renamed(mods_dir: &Path, folder: &str) -> Result<(), String> {
+    let new = mods_dir.join(folder);
+    if new.exists() {
+        return Ok(());
+    }
+    let old = RENAMED.iter().filter(|(_, n)| n.eq_ignore_ascii_case(folder)).map(|(o, _)| mods_dir.join(o)).find(|o| o.join(MARKER).is_file());
+    let Some(old) = old else { return Ok(()) };
+    fs::rename(&old, &new).map_err(|e| {
+        format!("{} lässt sich nicht in {folder} umbenennen ({e}). Bitte EM4 schließen und den Hub nicht aus diesem Ordner starten.", old.display())
+    })
+}
+
+/// A path inside a renamed mod folder, moved to the new name once that is there.
+pub fn moved_path(path: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = path.components().collect();
+    let at = parts.iter().rposition(|c| c.as_os_str().eq_ignore_ascii_case("Mods"))? + 1;
+    let (_, new) = RENAMED.iter().find(|(old, _)| parts.get(at).is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(old)))?;
+    let moved: PathBuf = parts.iter().enumerate().map(|(i, c)| if i == at { std::ffi::OsStr::new(new) } else { c.as_os_str() }).collect();
+    (!path.exists() && moved.exists()).then_some(moved)
+}
+
 // ------------------------------------------------------------------ plan and apply
 
 #[derive(Debug, Default)]
@@ -437,7 +463,7 @@ pub fn apply(
                 }
             }
             fs::create_dir_all(&backup).map_err(|e| err("Sicherung", &backup, e))?;
-            let note = format!("Vom AUBLst Hub vor dem Wechsel auf {} gesichert.\r\n", m.version);
+            let note = format!("Vom Auenburg+ Hub vor dem Wechsel auf {} gesichert.\r\n", m.version);
             fs::write(backup.join(BACKUP_MARK), note).map_err(|e| err("Sicherung", &backup, e))?;
             backed_up = true;
         }
@@ -617,6 +643,7 @@ pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathB
             return Err("Das Manifest nennt einen anderen Mod-Ordner als der Katalog".into());
         }
         let mods_dir = game_dir.join("Mods");
+        move_renamed(&mods_dir, &manifest.folder)?;
         let old = installed(&mods_dir.join(&manifest.folder)).map(|i| i.version).unwrap_or_default();
         let mut cache = HashCache::load(cache_file);
         let checked = |i: usize, n: usize| set("Prüfe Dateien", i as u64, n as u64);
@@ -893,5 +920,33 @@ mod tests {
         assert_eq!(notes(&catalog.channels[0]), [("1.1".into(), "neu".into()), ("1.0".into(), "alt".into())]);
         // An older server: only the current version, taken from its version block.
         assert_eq!(catalog.channels[1].history, [Release { version: "1.1".into(), notes: "neu".into(), published_at: "2026-11-20 10:00:00".into() }]);
+    }
+
+    #[test]
+    fn an_installed_folder_moves_to_its_new_name() {
+        let mods = temp("renamed").join("Mods");
+        let config = mods.join(r"AUBMP Hypax Submod\4_LST\AUBMP.cfg");
+        put(&mods, "AUBMP Hypax Submod/4_LST/AUBMP.cfg", "{}");
+        put(&mods, "AUBMP Hypax Submod WIP/4_LST/AUBMP.cfg", "{}");
+        assert_eq!(moved_path(&config), None, "nothing moved yet");
+
+        // Without a marker the folder isn't the hub's: the author's copies stay.
+        move_renamed(&mods, "AUBPlus WIP").unwrap();
+        move_renamed(&mods, "AUBPlus").unwrap();
+        assert!(!mods.join("AUBPlus").exists());
+
+        put(&mods, &format!("AUBMP Hypax Submod/{MARKER}"), r#"{"version":"0.1.9"}"#);
+        move_renamed(&mods, "aubplus").unwrap();
+        assert_eq!(read(&mods, "aubplus/4_LST/AUBMP.cfg").as_deref(), Some("{}"));
+        assert!(!mods.join("AUBMP Hypax Submod").exists());
+        assert!(mods.join("AUBMP Hypax Submod WIP").is_dir());
+        assert_eq!(moved_path(&config), Some(mods.join(r"AUBPlus\4_LST\AUBMP.cfg")));
+        assert_eq!(moved_path(&mods.join(r"AUBMP\4_LST\AUBMP.cfg")), None);
+
+        // Once there, the new folder is left alone.
+        put(&mods, &format!("AUBMP Hypax Submod/{MARKER}"), "{}");
+        move_renamed(&mods, "AUBPlus").unwrap();
+        assert!(mods.join("AUBMP Hypax Submod").is_dir());
+        fs::remove_dir_all(mods.parent().unwrap()).unwrap();
     }
 }

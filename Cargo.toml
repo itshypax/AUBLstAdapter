@@ -4,7 +4,7 @@ version = "2.5.0"
 edition = "2024"
 
 [[bin]]
-name = "AUBLstHub"
+name = "AUBPlusHub"
 path = "src/main.rs"
 
 [dependencies]

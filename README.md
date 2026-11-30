@@ -1,12 +1,14 @@
-# AUBLst Adapter
+# Auenburg+ Hub
 
 Läuft auf dem Rechner mit Emergency 4 und verbindet das Spiel mit einer [AUBLst](https://github.com/itshypax/AUBLst)-Leitstelle. Der Adapter liest, was die Mod in die `logfile.txt` des Spiels schreibt (Fahrzeuge, Einsätze, Krankenhäuser, Funkmeldungen), schickt es an den Server und schreibt die Befehle der Leitstelle in die Sync-Datei, die die Mod liest.
 
-Eine einzelne `AUBLstHub.exe`, ohne .NET und ohne Installation. Bis v1.6.1 hieß sie `AUBLstAdapter.exe`, bis v1.3.0 `emlst-adapter.exe`. Wer per Selbst-Update kommt, behält seinen bisherigen Dateinamen.
+Eine einzelne `AUBPlusHub.exe`, ohne .NET und ohne Installation. Bis v2.5.0 hieß sie `AUBLstHub.exe`, bis v1.6.1 `AUBLstAdapter.exe`, bis v1.3.0 `emlst-adapter.exe`. Liegt sie noch unter einem dieser Namen, benennt sie sich beim Start selbst um, außer neben ihr liegt schon eine `AUBPlusHub.exe`.
+
+Der Hub installiert und aktualisiert auch den Submod Auenburg+ (bis 0.1.9 "AUBMP Hypax Submod"). Sein Ordner heißt jetzt `Mods\AUBPlus`. Ein vom Hub installierter alter Ordner wird beim ersten Update dorthin umbenannt, geladen wird nur, was sich geändert hat.
 
 ## Mit der eigenen Mod ausliefern
 
-1. `AUBLstHub.exe` aus dem [neuesten Release](../../releases/latest) laden.
+1. `AUBPlusHub.exe` aus dem [neuesten Release](../../releases/latest) laden.
 2. `example_config.cfg` als `config.cfg` neben die Exe legen und ausfüllen:
    - `mod_id` (oben und in `request_data`): die ID, unter der das Kartenbild der Mod beim Server liegt.
    - `map_bounds`: bei einer vollen Freeplay-Karte so lassen.

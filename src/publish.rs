@@ -1,4 +1,4 @@
-//! `AUBLstHub.exe --publish`: a small window of its own for the mod author. It works out
+//! `AUBPlusHub.exe --publish`: a small window of its own for the mod author. It works out
 //! the delta of a mod folder against the local AUBMP, uploads only the files the
 //! server lacks and publishes the version. Players never see it.
 
@@ -311,7 +311,7 @@ struct PublishApp {
 impl PublishApp {
     fn new() -> Self {
         let game_dir = read_setting(REG_GAME_DIR, "");
-        let folder = read_setting("PublishFolder", "AUBMP Hypax Submod");
+        let folder = read_setting("PublishFolder", "AUBPlus WIP");
         let mut app = PublishApp {
             folders: Vec::new(),
             target: read_setting("PublishTarget", &default_target(&folder)),
@@ -319,7 +319,7 @@ impl PublishApp {
             folder,
             base_folder: read_setting("PublishBase", "AUBMP"),
             base_label: read_setting("PublishBaseLabel", ""),
-            mod_id: read_setting("PublishModId", "AUBMP_Hypax_Submod"),
+            mod_id: read_setting("PublishModId", "AUBPlus"),
             channel: read_setting("PublishChannel", "Test"),
             version: String::new(),
             notes: String::new(),
@@ -625,7 +625,7 @@ impl eframe::App for PublishApp {
 }
 
 pub fn run() -> eframe::Result {
-    let viewport = egui::ViewportBuilder::default().with_title("AUBLst Hub: Veröffentlichen").with_inner_size([560.0, 640.0]);
+    let viewport = egui::ViewportBuilder::default().with_title("Auenburg+ Hub: Veröffentlichen").with_inner_size([560.0, 640.0]);
     eframe::run_native(
         "AUBLst Publish",
         eframe::NativeOptions { viewport, ..Default::default() },
