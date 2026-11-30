@@ -140,6 +140,35 @@ pub struct Shared {
     pub outbox: VecDeque<Value>,
     /// The mod's last feature line and when it came.
     pub game_features: Option<(Value, Instant)>,
+    /// The round's handshake, to answer again when the window switches configs.
+    pub handshake: Option<String>,
+    /// The game runs another mod than the config's; the window switches over.
+    pub wrong_mod: Option<WrongMod>,
+    /// Set with the first `wrong_mod`, so a mod without a config is reported once.
+    pub mod_checked: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct WrongMod {
+    /// The folder under Mods whose sync file the game asked for.
+    pub running: String,
+    pub handshake: Option<String>,
+}
+
+/// Each mod reads its own sync file and logs this while the file is missing. The hub
+/// writes only the config's, so the line names a mod that runs without its config.
+const MISSING_SYNC: &str = "!LSTsync : File is NULL - does ";
+
+/// The mod folder the game runs, when the sync file it misses isn't the session's.
+fn foreign_mod(line: &str, game_dir: &Path, sync_file: &Path) -> Option<String> {
+    let path = line.strip_prefix(MISSING_SYNC)?.strip_suffix(" exist?")?;
+    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    if norm(&game_dir.join(path)) == norm(sync_file) {
+        return None;
+    }
+    let mut parts = path.split(['/', '\\']);
+    parts.next().filter(|p| p.eq_ignore_ascii_case("Mods"))?;
+    parts.next().filter(|p| !p.is_empty()).map(str::to_string)
 }
 
 impl Shared {
@@ -238,7 +267,7 @@ impl Session {
     }
 
     /// Answers the game's handshake. From here on the game reads the sync file from the start.
-    fn handshake(&self, text: &str) -> io::Result<()> {
+    pub fn handshake(&self, text: &str) -> io::Result<()> {
         let mut active = self.sync.lock().unwrap();
         write_sync_file(&self.sync_file, &[format!("42|{text}")], true)?;
         *active = true;
@@ -819,7 +848,16 @@ fn take_lines(s: &Session, batch: &mut Batch, lines: &[String], restarted: bool,
         if let Some(features) = batch.features.take() {
             s.update(|sh| sh.game_features = Some((features, Instant::now())));
         }
+        if let Some(running) = foreign_mod(line, &s.game_dir, &s.sync_file) {
+            s.update(|sh| {
+                if !std::mem::replace(&mut sh.mod_checked, true) {
+                    sh.wrong_mod = Some(WrongMod { running, handshake: sh.handshake.clone() });
+                }
+            });
+            continue;
+        }
         if let Some(handshake) = handshake {
+            s.update(|sh| sh.handshake = Some(handshake.clone()));
             match s.handshake(&handshake) {
                 Ok(()) => {
                     *awaiting_handshake = false;
@@ -1371,6 +1409,30 @@ mod tests {
         );
         assert_eq!(s.shared.lock().unwrap().game_log.len(), 3);
         assert_eq!(batch.summary(), "1 Fahrzeug");
+    }
+
+    #[test]
+    fn a_round_in_another_mod_shows_through_its_missing_sync_file() {
+        let game = temp("wrong_mod");
+        std::fs::create_dir_all(game.join(r"Mods\AUBMP")).unwrap();
+        let mut s = session(&game.join(r"Mods\AUBMP\LST.sync"), "");
+        s.game_dir = game.clone();
+        let missing = |path: &str| format!("!LSTsync : File is NULL - does {path} exist?");
+        let wrong = |s: &Session| s.shared.lock().unwrap().wrong_mod.take();
+
+        // Its own sync file missing for a moment is no other mod.
+        take_lines(&s, &mut Batch::default(), &[missing("Mods/aubmp/LST.sync")], false, &mut true);
+        assert_eq!(wrong(&s), None);
+
+        let lines = ["!LSTcmd::i7".to_string(), missing("Mods/AUBMP Hypax Submod/LST.sync"), missing("Mods/AUBMP Hypax Submod/LST.sync")];
+        take_lines(&s, &mut Batch::default(), &lines, false, &mut true);
+        assert_eq!(wrong(&s), Some(WrongMod { running: "AUBMP Hypax Submod".into(), handshake: Some("7".into()) }));
+        take_lines(&s, &mut Batch::default(), &[missing("Mods/AUBMP Hypax Submod/LST.sync")], false, &mut false);
+        assert_eq!(wrong(&s), None, "the game logs it every loop, the window hears it once");
+
+        assert_eq!(foreign_mod(&missing("input.txt"), &game, &s.sync_file), None);
+        assert_eq!(foreign_mod("LSTsync : irgendwas", &game, &s.sync_file), None);
+        std::fs::remove_dir_all(&game).unwrap();
     }
 
     #[test]

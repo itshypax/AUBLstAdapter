@@ -80,6 +80,10 @@ fn plain(v: &Value) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_string)
 }
 
+fn config_mod_id(path: &Path) -> Option<String> {
+    load_config(path).ok().map(|c| plain(&c.mod_id))
+}
+
 /// "7f3c9a1e5b2d4c86" as "7f3c 9a1e 5b2d 4c86", easier to read out and compare.
 fn grouped(code: &str) -> String {
     code.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
@@ -279,8 +283,7 @@ impl AdapterApp {
         }
         if matches!(self.config_state, Pick::Missing) {
             let game = matches!(self.game_dir_state, Pick::Ok).then(|| PathBuf::from(&self.game_dir));
-            let mod_id = |p: &Path| load_config(p).ok().map(|c| plain(&c.mod_id));
-            if let Some(file) = setup::find_config(&exe, game.as_deref(), mod_id) {
+            if let Some(file) = setup::find_config(&exe, game.as_deref(), config_mod_id) {
                 self.config_path = file.display().to_string();
                 write_setting(REG_CONFIG, &self.config_path);
                 self.reload_config();
@@ -387,6 +390,15 @@ impl AdapterApp {
                 self.fail(format!("Startdaten senden fehlgeschlagen: {e}"));
             }
         }
+        // Only a missing sync file shows in the log which mod runs, so another mod's
+        // file left from an earlier round would hide it.
+        let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+        for (_, other) in setup::mod_configs(&session.game_dir.join("Mods"), |_| true, &config_mod_id) {
+            let other = load_config(&other).ok().and_then(|c| c.raw["sync_path"].as_str().map(|p| session.game_dir.join(p)));
+            if let Some(file) = other.filter(|f| norm(f) != norm(&session.sync_file)) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
         if let Err(e) = session.write_sync(&[], false) {
             self.fail(format!("Sync-Datei {}: {e}", session.sync_file.display()));
         }
@@ -398,6 +410,37 @@ impl AdapterApp {
         let log_upload_session = session.clone();
         std::thread::spawn(move || adapter::run_log_uploader(log_upload_session));
         self.session = Some(session);
+    }
+
+    /// The game runs another mod than the config's. The server fixes a session's mod and
+    /// each config has its own sync file, so that mod's config needs a new code; the
+    /// round's handshake is answered again into its sync file.
+    fn poll_wrong_mod(&mut self) {
+        let Some(wrong) = self.shared.lock().unwrap().wrong_mod.take() else { return };
+        let Some((old, server)) = self.config.as_ref().map(|c| (plain(&c.mod_id), c.api.clone())) else { return };
+        let running = wrong.running;
+        let mods = Path::new(&self.game_dir).join("Mods");
+        let Some(file) = setup::config_of_mod(&mods, &running, config_mod_id) else {
+            return self.fail(format!("Im Spiel läuft {running}, die Config gehört zu {old}. Für {running} ist keine Config zu finden, bitte selbst wählen."));
+        };
+        self.config_path = file.display().to_string();
+        write_setting(REG_CONFIG, &self.config_path);
+        self.reload_config();
+        // The player connected to this server; a mod's own config may name another.
+        if let Some(c) = &mut self.config {
+            c.api = server;
+        }
+        self.disconnect();
+        self.request_token();
+        let Some(session) = &self.session else { return };
+        let answered = wrong.handshake.as_deref().map_or(Ok(()), |h| session.handshake(h));
+        match answered {
+            Ok(()) => self.note(
+                Level::Good,
+                &format!("Im Spiel läuft {running}, die Config gehörte zu {old}. Config umgestellt, neuer Code: {}", self.token),
+            ),
+            Err(e) => self.fail(format!("Sync-Datei: {e}")),
+        }
     }
 
     fn disconnect(&mut self) {
@@ -1544,6 +1587,7 @@ impl eframe::App for AdapterApp {
         }
         self.apply_update(false);
         self.poll_submod();
+        self.poll_wrong_mod();
         let rows = self.status_rows();
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
         ui.spacing_mut().button_padding = vec2(10.0, 5.0);

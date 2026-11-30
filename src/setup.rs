@@ -73,16 +73,32 @@ pub fn find_config(exe: &Path, game_dir: Option<&Path>, mod_id: impl Fn(&Path) -
     if found.is_empty()
         && let Some(game) = game_dir
     {
-        let mods = game.join("Mods");
-        // Mods\<mod>\<folder>\<config> at most: one level deeper means thousands of
-        // model and texture folders, and a window that takes seconds to open.
-        cfg_files(&mods, 0, 2, &mut found);
-        found.retain(|(_, p)| {
-            let folder = p.strip_prefix(&mods).ok().and_then(|rel| rel.components().next());
-            let folder = folder.map(|c| c.as_os_str().to_string_lossy().into_owned());
-            mod_id(p).zip(folder).is_some_and(|(id, folder)| names_folder(&id, &folder))
-        });
+        found = mod_configs(&game.join("Mods"), |_| true, &mod_id);
     }
+    highest(found)
+}
+
+/// The config of the mod the game runs, named by its folder or its mod id.
+pub fn config_of_mod(mods: &Path, running: &str, mod_id: impl Fn(&Path) -> Option<String>) -> Option<PathBuf> {
+    highest(mod_configs(mods, |folder| names_folder(running, folder), &mod_id))
+}
+
+/// Configs in `Mods\<mod>\<folder>` whose mod id names their own mod folder.
+pub fn mod_configs(mods: &Path, folder_fits: impl Fn(&str) -> bool, mod_id: &impl Fn(&Path) -> Option<String>) -> Vec<(usize, PathBuf)> {
+    let mut found = Vec::new();
+    // Mods\<mod>\<folder>\<config> at most: one level deeper means thousands of
+    // model and texture folders, and a window that takes seconds to open.
+    cfg_files(mods, 0, 2, &mut found);
+    found.retain(|(_, p)| {
+        let folder = p.strip_prefix(mods).ok().and_then(|rel| rel.components().next());
+        let folder = folder.map(|c| c.as_os_str().to_string_lossy().into_owned());
+        folder.as_deref().is_some_and(&folder_fits) && mod_id(p).zip(folder).is_some_and(|(id, folder)| names_folder(&id, &folder))
+    });
+    found
+}
+
+/// The highest config; two at the same height are a guess, so none.
+fn highest(mut found: Vec<(usize, PathBuf)>) -> Option<PathBuf> {
     found.sort();
     match found.as_slice() {
         [(depth, path), rest @ ..] if rest.first().is_none_or(|(d, _)| d > depth) => Some(path.clone()),
@@ -209,6 +225,11 @@ mod tests {
         fs::create_dir_all(root.join(r"Game\Mods\Other\4_LST")).unwrap();
         fs::write(root.join(r"Game\Mods\Other\4_LST\Other.cfg"), "Other").unwrap();
         assert_eq!(find_config(&elsewhere, Some(&root.join("Game")), mod_id), None);
+
+        // The mod the game runs, by folder or by mod id.
+        let mods = root.join(r"Game\Mods");
+        assert_eq!(config_of_mod(&mods, "AUBMP_Hypax_Submod", mod_id), Some(submod.join("AUBMP.cfg")));
+        assert_eq!(config_of_mod(&mods, "AUBMP", mod_id), None);
         fs::remove_dir_all(&root).unwrap();
     }
 }
