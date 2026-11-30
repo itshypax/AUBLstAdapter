@@ -943,6 +943,13 @@ impl AdapterApp {
                 write_setting(REG_CONFIG, &self.config_path);
                 self.reload_config();
             }
+            // A hub kept in the moved folder still points at the old one for updates and
+            // its files beside the exe, so it starts again from where it now lies.
+            if let Some(exe) = std::env::current_exe().ok().and_then(|e| mods::moved_path(&e))
+                && std::process::Command::new(&exe).spawn().is_ok()
+            {
+                std::process::exit(0);
+            }
             // A fresh install brings its dispatch config; take it if none is chosen yet.
             self.auto_setup();
         }

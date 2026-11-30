@@ -657,6 +657,9 @@ pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathB
             return Err("Das Manifest nennt einen anderen Mod-Ordner als der Katalog".into());
         }
         let mods_dir = game_dir.join("Mods");
+        // Started by double-click from the mod's 4_LST, the hub's working directory would
+        // keep Windows from renaming the folder.
+        let _ = std::env::set_current_dir(&game_dir);
         move_renamed(&mods_dir, &manifest.folder)?;
         let old = installed(&mods_dir.join(&manifest.folder)).map(|i| i.version).unwrap_or_default();
         let mut cache = HashCache::load(cache_file);
