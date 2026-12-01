@@ -35,6 +35,8 @@ const LOGO: &[u8] = include_bytes!("../assets/logo.png");
 // The submod's multiplayer loading screen (UI/Game/Loading/bg_multiplayer.dds).
 const BACKGROUND: &[u8] = include_bytes!("../assets/background.png");
 const EM4P: &str = "https://github.com/annabelsandford/em4_mem_patch";
+// Swap in a new invite here when this one expires.
+const DISCORD: &str = "https://discord.gg/GwDf2mdtpY";
 const SUBMOD_FOLDER: &str = "AUBPlus";
 // From steamapps\appmanifest_757210.acf and the game's steam_appid.txt.
 const STEAM_VALIDATE: &str = "steam://validate/757210";
@@ -643,6 +645,9 @@ impl AdapterApp {
             let folder = ui.add_enabled(Path::new(&self.game_dir).is_dir(), egui::Button::new(with_icon(icon::FOLDER, "Spielordner")));
             if folder.on_hover_text("Im Explorer öffnen").clicked() {
                 shell_open(&self.game_dir);
+            }
+            if ui.button(with_icon(icon::DISCORD, "Discord")).on_hover_text(DISCORD).clicked() && !shell_open(DISCORD) {
+                self.fail("Browser öffnen fehlgeschlagen".into());
             }
             ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::HINT));

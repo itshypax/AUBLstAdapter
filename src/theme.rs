@@ -68,6 +68,7 @@ pub mod icon {
     pub const SHIELD_CHECK: &str = "\u{E40C}";
     pub const DOWNLOAD: &str = "\u{E20C}";
     pub const REFRESH: &str = "\u{E036}";
+    pub const DISCORD: &str = "\u{E61A}";
 }
 
 pub fn with_icon(icon: &str, text: &str) -> String {
