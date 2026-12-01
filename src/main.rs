@@ -38,6 +38,8 @@ const EM4P: &str = "https://github.com/annabelsandford/em4_mem_patch";
 // Swap in a new invite here when this one expires.
 const DISCORD: &str = "https://discord.gg/GwDf2mdtpY";
 const SUBMOD_FOLDER: &str = "AUBPlus";
+/// AUBMP ships its interface installer and deinstaller here.
+const GUI_FOLDER: &str = r"Mods\AUBMP\2_GUI";
 // From steamapps\appmanifest_757210.acf and the game's steam_appid.txt.
 const STEAM_VALIDATE: &str = "steam://validate/757210";
 /// Where the hub keeps logfile.txt of the last crash: the next game start overwrites the original.
@@ -142,6 +144,7 @@ struct AdapterApp {
     /// The edited copy of `game_cfg`'s settings; saved only on "Speichern".
     settings: Option<Settings>,
     exe_info: Option<setup::ExeInfo>,
+    gui: Option<setup::Gui>,
     // Submod tab. Everything that talks to the mod server runs in a thread, so the
     // dispatch tab never waits on it.
     catalog: Arc<Mutex<Option<Result<mods::Catalog, String>>>>,
@@ -198,6 +201,7 @@ impl AdapterApp {
             game_cfg: Err(String::new()),
             settings: None,
             exe_info: None,
+            gui: None,
             catalog: Arc::default(),
             catalog_busy: Arc::default(),
             codes: read_setting(REG_MOD_CODES, "").lines().map(str::to_string).filter(|c| !c.is_empty()).collect(),
@@ -311,6 +315,7 @@ impl AdapterApp {
     fn load_game(&mut self) {
         let dir = Path::new(&self.game_dir);
         self.exe_info = setup::game_exe(dir).and_then(|exe| setup::exe_info(&exe));
+        self.gui = setup::is_game_dir(dir).then(|| setup::gui_state(dir));
         self.game_cfg = if matches!(self.game_dir_state, Pick::Ok) && !dir.join(gamecfg::FILE).is_file() {
             Err("Noch keine em4.cfg. Das Spiel legt sie beim ersten Start an.".into())
         } else {
@@ -845,30 +850,41 @@ impl AdapterApp {
         }
     }
 
-    /// Only tells: patching would mean shipping a modified game exe.
-    fn mem_patch(&self, ui: &mut Ui) {
-        let (color, title, detail) = match self.exe_info {
-            None => (theme::OFF, "Keine Spiel-Exe gefunden", "Erst den Spielordner wählen."),
+    /// Only tells: patching would mean shipping a modified game exe, and the GUI installer is
+    /// AUBMP's, the player runs it. A warning's title opens where the fix is.
+    fn game_checks(&self, ui: &mut Ui) {
+        use setup::Gui;
+        let no_exe = (theme::OFF, "Keine Spiel-Exe", "Erst den Spielordner wählen.");
+        let patch = match self.exe_info {
+            None => no_exe,
             Some(info) if info.large_address => (theme::GOOD, "4-GB-Patch aktiv", "Das Spiel darf bis zu 4 GB Speicher nutzen."),
             Some(info) if info.steam_drm => {
-                (theme::WARN, "4-GB-Patch nicht aktiv", "Steam-Fassung ohne Patch, das Spiel nutzt höchstens 2 GB Speicher.")
+                (theme::WARN, "4-GB-Patch fehlt", "Steam-Fassung ohne Patch, das Spiel nutzt höchstens 2 GB Speicher.")
             }
-            Some(_) => (theme::WARN, "4-GB-Patch nicht aktiv", "Das Spiel nutzt höchstens 2 GB Speicher.")
+            Some(_) => (theme::WARN, "4-GB-Patch fehlt", "Das Spiel nutzt höchstens 2 GB Speicher."),
         };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(icon::MEMORY).size(20.0).color(color));
-            // Leave room for the EM4P button, or the detail runs under it in the narrow card.
-            let button_room = if color == theme::WARN { 90.0 } else { 0.0 };
-            ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width() - button_room);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(RichText::new(title).size(14.5).color(theme::STRONG));
-                ui.add(egui::Label::new(RichText::new(detail).size(11.5).color(theme::DIM)).wrap());
-            });
-            if color == theme::WARN {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(with_icon(icon::OPEN, "EM4P")).on_hover_text(EM4P).clicked() && !shell_open(EM4P) {
-                        self.fail("Browser öffnen fehlgeschlagen".into());
+        let gui = match self.gui {
+            None => no_exe,
+            Some(Gui::Installed) => (theme::GOOD, "GUI installiert", "Das Spiel zeigt die Oberfläche von Auenburg."),
+            Some(Gui::Missing) => {
+                (theme::WARN, "GUI fehlt", "Das Spiel zeigt die Original-Oberfläche. In 2_GUI gui_installer_11.exe ausführen.")
+            }
+            Some(Gui::Partial) => {
+                (theme::WARN, "GUI unvollständig", "Einige Dateien sind nicht die des Installers. gui_installer_11.exe noch einmal ausführen.")
+            }
+        };
+        let folder = Path::new(&self.game_dir).join(GUI_FOLDER).display().to_string();
+        let items = [(icon::MEMORY, patch, EM4P.to_string(), "EM4P öffnen"), (icon::MONITOR, gui, folder, "2_GUI öffnen")];
+        ui.columns(2, |cols| {
+            for (ui, (glyph, (color, title, detail), target, action)) in cols.iter_mut().zip(items) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(glyph).size(20.0).color(color));
+                    let warn = color == theme::WARN;
+                    let label = ui.add(egui::Label::new(RichText::new(title).size(14.5).color(theme::STRONG)).sense(egui::Sense::click()).selectable(false));
+                    let hover = if warn { format!("{detail}\nKlick: {action}") } else { detail.to_string() };
+                    let label = label.on_hover_text(hover);
+                    if warn && label.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !shell_open(&target) {
+                        self.fail(format!("{target} lässt sich nicht öffnen"));
                     }
                 });
             }
@@ -1602,6 +1618,10 @@ impl eframe::App for AdapterApp {
                 self.load_game();
                 self.keep_crash_log();
             }
+            // Catches the installer run while the hub is open.
+            if self.gui.is_some_and(|g| g != setup::Gui::Installed) {
+                self.gui = Some(setup::gui_state(Path::new(&self.game_dir)));
+            }
         }
         if self.checked.0.elapsed() >= RECHECK {
             self.check_updates();
@@ -1653,7 +1673,7 @@ impl eframe::App for AdapterApp {
                     ui.scope_builder(in_rect(left), |ui| {
                         egui::ScrollArea::vertical().id_salt("game_left").show(ui, |ui| {
                             card(ui, "Ordner und Config", |ui| self.paths(ui));
-                            card(ui, "Speicher-Patch", |ui| self.mem_patch(ui));
+                            card(ui, "Speicher-Patch und GUI", |ui| self.game_checks(ui));
                             card(ui, "Logs und Absturz", |ui| self.logs(ui));
                         });
                     });

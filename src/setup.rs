@@ -52,6 +52,38 @@ pub fn is_game_dir(dir: &Path) -> bool {
     game_exe(dir).is_some()
 }
 
+/// The interface files AUBMP's `2_GUI\gui_installer_11.exe` writes into `Data`, with the hashes of
+/// its copies. `gui_deinstaller.exe` puts the game's own back.
+/// shortcut: pinned to installer 11, a new AUBMP GUI needs its hashes here.
+const GUI_FILES: [(&str, &str); 5] = [
+    (r"UI\Game\BaseWindow\basewindow.xml", "b1397a89475e623a582580f48bcf693a22b00ae67077f08df8bb16c213cdb4a0"),
+    (r"UI\Game\InfoBar\infobar.xml", "a04c012dfaea6c4a056caf9f46a71f666a08bc89a0280f96fed9a8bca4106b51"),
+    (r"UI\Game\Navigator\navigator.xml", "b704ff8cdea3c8300021b6d04c7ca955b4980ae12a1858af8e33e259e622e6b8"),
+    (r"UI\Game\Radar\radar.xml", "642ba5fad4a8f4f7ba24591f55c5ec36ff79449559364d8c25bc98c0f434c38c"),
+    (r"UI\Game\Supervisor\supervisor.xml", "4ee7b3d1cdc4d707b153db1550349b64c67987a96f6d005af61a97c430fff0aa"),
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Gui {
+    Installed,
+    Missing,
+    /// Some files are the installer's, others not: an install that broke off or got overwritten.
+    Partial,
+}
+
+pub fn gui_state(game_dir: &Path) -> Gui {
+    gui_in(&game_dir.join("Data"), &GUI_FILES)
+}
+
+fn gui_in(data: &Path, files: &[(&str, &str)]) -> Gui {
+    let hash = |rel: &str| fs::File::open(data.join(rel)).and_then(crate::mods::sha256_reader).ok();
+    match files.iter().filter(|(rel, sha)| hash(rel).as_deref() == Some(sha)).count() {
+        0 => Gui::Missing,
+        n if n == files.len() => Gui::Installed,
+        _ => Gui::Partial,
+    }
+}
+
 /// A mod ships the adapter inside the game folder, so the exe's own parents come first,
 /// then every Steam library, then the retail install.
 pub fn find_game_dir(exe: &Path) -> Option<PathBuf> {
@@ -177,6 +209,23 @@ mod tests {
         b[table + 40..table + 45].copy_from_slice(b".data");
         assert_eq!(pe_info(&b), Some(ExeInfo { large_address: true, steam_drm: false }));
         assert_eq!(pe_info(b"MZ"), None);
+    }
+
+    #[test]
+    fn the_gui_counts_only_when_every_file_is_the_installers() {
+        let data = std::env::temp_dir().join("aublst-adapter-gui-test");
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(&data).unwrap();
+        let sha = |text: &str| crate::mods::sha256_reader(text.as_bytes()).unwrap();
+        let (a, b) = (sha("gui a"), sha("gui b"));
+        let files = [("a.xml", a.as_str()), ("b.xml", b.as_str())];
+        assert_eq!(gui_in(&data, &files), Gui::Missing);
+        fs::write(data.join("a.xml"), "gui a").unwrap();
+        fs::write(data.join("b.xml"), "original b").unwrap();
+        assert_eq!(gui_in(&data, &files), Gui::Partial);
+        fs::write(data.join("b.xml"), "gui b").unwrap();
+        assert_eq!(gui_in(&data, &files), Gui::Installed);
+        fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
