@@ -32,6 +32,8 @@ pub const LOCAL_ONLY: &[&str] = &[
     "**/absturz-logfile.txt",
     "Scripts/**/*.py",
     "Scripts/Source/**",
+    // EM4's editor/debug mode copies loaded models to <model>.__em4debug_<pid>_<n>.v3o.
+    "**/*.__em4debug_*",
 ];
 /// Mod folders that got a new name, (old, new). An update moves the player's copy over,
 /// so only what changed is loaded.
@@ -795,6 +797,8 @@ mod tests {
                 "Scripts/Source/Command/a.script",
                 "Scripts/Game/Command/a.script",
                 "Units/a.txt",
+                "Models/Vehicles/X/RTW_WAS.v3o",
+                "Models/Vehicles/X/RTW_WAS.__em4debug_0564_0001.v3o",
             ] {
                 put(&dir, rel, "x");
             }
@@ -802,7 +806,7 @@ mod tests {
             fs::remove_dir_all(&dir).unwrap();
             found
         };
-        assert_eq!(found, ["4_LST/AUBMP.cfg", "Scripts/Game/Command/a.script", "Units/a.txt"]);
+        assert_eq!(found, ["4_LST/AUBMP.cfg", "Models/Vehicles/X/RTW_WAS.v3o", "Scripts/Game/Command/a.script", "Units/a.txt"]);
     }
 
     #[test]
