@@ -211,8 +211,11 @@ struct Status {
     done: u64,
     total: u64,
     result: Option<Result<String, String>>,
+    /// A published release whose Discord post failed, for the resend button.
+    unsent: Option<Release>,
 }
 
+#[derive(Clone)]
 struct Release {
     server: String,
     key: String,
@@ -282,9 +285,11 @@ fn upload(r: &Release, files: &[(String, u64, String)], status: &Mutex<Status>) 
     mods::post_json(&http, &format!("{}/mods/{}/versions/{}/publish", r.server, r.mod_id, r.version), key, &json!({}))?;
     let count = if missing.len() == 1 { "1 Datei".to_string() } else { format!("{} Dateien", missing.len()) };
     let mut done = format!("{} {} ist im Kanal {} veröffentlicht, {count} hochgeladen", r.mod_id, r.version, r.channel);
-    // The version is out either way; a failed post only gets mentioned.
+    // The version is out either way; a failed post gets logged and can be sent again.
     if let Err(e) = announce(r) {
+        adapter::log_error(&format!("Discord-Meldung zu {} {} fehlgeschlagen: {e}", r.mod_id, r.version));
         done += &format!(". Discord-Meldung fehlgeschlagen: {e}");
+        status.lock().unwrap().unsent = Some(r.clone());
     }
     Ok(done)
 }
@@ -294,13 +299,13 @@ fn announce(r: &Release) -> Result<(), String> {
     if r.webhook.is_empty() || r.channel != ANNOUNCED_CHANNEL {
         return Ok(());
     }
-    let res = mods::agent(Duration::from_secs(20))
+    let mut res = mods::agent(Duration::from_secs(20))
         .post(&r.webhook)
         .send_json(announcement(&r.version, &r.notes))
         .map_err(|e| e.to_string())?;
     match res.status().as_u16() {
         200..=299 => Ok(()),
-        s => Err(format!("Discord antwortet {s}")),
+        s => Err(format!("Discord antwortet {s} {}", res.body_mut().read_to_string().unwrap_or_default().trim())),
     }
 }
 
@@ -632,7 +637,7 @@ impl eframe::App for PublishApp {
                     self.publish();
                 }
             });
-            let s = self.status.lock().unwrap();
+            let mut s = self.status.lock().unwrap();
             if self.busy && s.result.is_none() {
                 let share = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
                 ui.add(theme::progress(share, s.text.as_str()));
@@ -644,6 +649,27 @@ impl eframe::App for PublishApp {
                     Err(e) => (theme::BAD_TEXT, e.as_str()),
                 };
                 ui.label(RichText::new(text).color(color));
+            }
+            let resend = s.unsent.clone().filter(|_| !self.busy);
+            if let Some(release) = resend
+                && ui.button("Discord-Meldung erneut senden").clicked()
+            {
+                self.busy = true;
+                (s.result, s.text, s.done, s.total) = (None, "Sende die Discord-Meldung".into(), 0, 0);
+                let status = self.status.clone();
+                std::thread::spawn(move || {
+                    let result = announce(&release)
+                        .map(|()| format!("Discord-Meldung zu {} gesendet", release.version))
+                        .map_err(|e| {
+                            adapter::log_error(&format!("Discord-Meldung zu {} {} fehlgeschlagen: {e}", release.mod_id, release.version));
+                            format!("Discord-Meldung fehlgeschlagen: {e}")
+                        });
+                    let mut s = status.lock().unwrap();
+                    if result.is_ok() {
+                        s.unsent = None;
+                    }
+                    s.result = Some(result);
+                });
             }
             let finished = self.busy && s.result.is_some();
             let published = matches!(s.result, Some(Ok(_)));
