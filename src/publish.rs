@@ -18,6 +18,9 @@ use crate::{REG_GAME_DIR, adapter, read_setting, theme, write_setting};
 /// Players' saves and the dispatch config with their own server_path stay theirs.
 const KEEP: &[&str] = &["Save/**", "4_LST/*.cfg"];
 const CRED_TARGET: &str = "AUBLst Hub/Betreiberschluessel";
+/// Set by hand in the publisher's registry, beside the other Publish* values.
+const REG_WEBHOOK: &str = "PublishWebhook";
+const ANNOUNCED_CHANNEL: &str = "Stabil";
 
 #[derive(Debug, Default)]
 pub struct Delta {
@@ -213,6 +216,8 @@ struct Status {
 struct Release {
     server: String,
     key: String,
+    /// Discord webhook of the news channel; empty: no announcement.
+    webhook: String,
     mod_id: String,
     channel: String,
     version: String,
@@ -276,7 +281,37 @@ fn upload(r: &Release, files: &[(String, u64, String)], status: &Mutex<Status>) 
     mods::post_json(&http, &format!("{}/mods/{}/versions", r.server, r.mod_id), key, &body)?;
     mods::post_json(&http, &format!("{}/mods/{}/versions/{}/publish", r.server, r.mod_id, r.version), key, &json!({}))?;
     let count = if missing.len() == 1 { "1 Datei".to_string() } else { format!("{} Dateien", missing.len()) };
-    Ok(format!("{} {} ist im Kanal {} veröffentlicht, {count} hochgeladen", r.mod_id, r.version, r.channel))
+    let mut done = format!("{} {} ist im Kanal {} veröffentlicht, {count} hochgeladen", r.mod_id, r.version, r.channel);
+    // The version is out either way; a failed post only gets mentioned.
+    if let Err(e) = announce(r) {
+        done += &format!(". Discord-Meldung fehlgeschlagen: {e}");
+    }
+    Ok(done)
+}
+
+/// Only the stable channel goes to the news channel: test versions are for testers with a code.
+fn announce(r: &Release) -> Result<(), String> {
+    if r.webhook.is_empty() || r.channel != ANNOUNCED_CHANNEL {
+        return Ok(());
+    }
+    let res = mods::agent(Duration::from_secs(20))
+        .post(&r.webhook)
+        .send_json(announcement(&r.version, &r.notes))
+        .map_err(|e| e.to_string())?;
+    match res.status().as_u16() {
+        200..=299 => Ok(()),
+        s => Err(format!("Discord antwortet {s}")),
+    }
+}
+
+fn announcement(version: &str, notes: &str) -> Value {
+    // An embed description holds 4096 characters.
+    let notes: String = notes.chars().take(3900).collect();
+    json!({ "embeds": [{
+        "title": format!("Auenburg+ {version}"),
+        "description": format!("**Changelog**\n{notes}"),
+        "color": 0xC8102E,
+    }] })
 }
 
 // ------------------------------------------------------------------ window
@@ -414,6 +449,7 @@ impl PublishApp {
         let release = Release {
             server: mods::server(),
             key,
+            webhook: read_setting(REG_WEBHOOK, "").trim().into(),
             mod_id: self.mod_id.trim().into(),
             channel: self.channel.trim().into(),
             version: self.version.trim().into(),
@@ -641,6 +677,15 @@ pub fn run() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_announcement_carries_version_and_changelog_and_stays_in_discords_limit() {
+        let v = announcement("0.2.3", "- Neuer AB-AS");
+        assert_eq!(v["embeds"][0]["title"], "Auenburg+ 0.2.3");
+        assert_eq!(v["embeds"][0]["description"], "**Changelog**\n- Neuer AB-AS");
+        let long = announcement("1", &"ä".repeat(5000));
+        assert!(long["embeds"][0]["description"].as_str().unwrap().chars().count() <= 4096);
+    }
 
     #[test]
     fn the_next_version_follows_the_highest_published_one() {

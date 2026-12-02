@@ -12,8 +12,12 @@ jobs:
     runs-on: windows-latest
     env:
       VT_API_KEY: ${{ secrets.VT_API_KEY }}
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The changelog needs the previous tag.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release
       - run: cargo build --release
@@ -37,3 +41,21 @@ jobs:
         with:
           files: target/release/AUBPlusHub.exe
           body_path: release-notes.md
+      # Posts to the news channel once the release is up; without the secret nothing is posted.
+      - name: Discord
+        if: env.DISCORD_WEBHOOK != ''
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
+          $range = if ($prev) { "$prev..$tag" } else { $tag }
+          $log = (git log $range --no-merges --format='- %s' | Where-Object { $_ -notmatch '^- Release ' }) -join "`n"
+          if ($log.Length -gt 3900) { $log = $log.Substring(0, 3900) }
+          $embed = @{
+            title = "Auenburg+ Hub $($tag.TrimStart('v'))"
+            url = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+            description = "**Changelog**`n$log"
+            color = 0xC8102E
+          }
+          $body = @{ embeds = @($embed) } | ConvertTo-Json -Depth 4
+          Invoke-RestMethod -Uri $env:DISCORD_WEBHOOK -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
