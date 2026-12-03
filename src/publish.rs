@@ -43,11 +43,16 @@ impl Delta {
 /// Uploaded even when the AUBMP has the same bytes: some AUBMP downloads come without
 /// these mod-root files, and a missing base file blocks the whole install.
 const ALWAYS_UPLOAD: &[&str] = &["e4mod.*"];
+/// Tool leftovers in the author's copy. Unlike LOCAL_ONLY they are not spared on players'
+/// disks, so the next update removes the ones older versions shipped. No "* - Kopie*":
+/// Bahn6.e4p uses "_gradientlight - Kopie.tga".
+const NOT_SHIPPED: &[&str] = &["**/Texture Studio Sicherung/**", "**/*.bak", "**/__pycache__/**"];
 
 /// A file counts as "base" when the AUBMP holds the same bytes anywhere, so a moved
 /// file isn't uploaded again.
 pub fn delta(mod_dir: &Path, base_dir: &Path, cache: &mut HashCache, progress: &dyn Fn(usize, usize)) -> std::io::Result<Delta> {
-    let (mod_files, base_files) = (mods::walk(mod_dir), mods::walk(base_dir));
+    let mod_files: Vec<String> = mods::walk(mod_dir).into_iter().filter(|rel| !NOT_SHIPPED.iter().any(|p| mods::glob(p, rel))).collect();
+    let base_files = mods::walk(base_dir);
     let total = mod_files.len() + base_files.len();
     let mut hashed = 0;
     let mut list = |root: &Path, files: &[String], origin: Origin| -> std::io::Result<Vec<Entry>> {
@@ -777,16 +782,20 @@ mod tests {
         put("Sub/LST.sync", "läuft");
         put("AUBMP/e4mod.key", "key");
         put("Sub/e4mod.key", "key");
+        put("Sub/Models/RTW/Texture Studio Sicherung/Aufbau 1796.png", "alt");
+        put("Sub/Models/Misc/streuer.bak", "alt");
+        put("Sub/Scripts/__pycache__/build.cpython-312.pyc", "pyc");
+        put("Sub/Textures/_gradient - Kopie.tga", "licht");
 
         let mut cache = HashCache::load(root.join("cache.json"));
         let d = delta(&root.join("Sub"), &root.join("AUBMP"), &mut cache, &|_, _| {}).unwrap();
-        assert_eq!((d.same, d.changed, d.added, d.removed), (2, 1, 3, 1));
-        assert_eq!(d.files.len(), 6, "no .git, no LST.sync");
+        assert_eq!((d.same, d.changed, d.added, d.removed), (2, 1, 4, 1));
+        assert_eq!(d.files.len(), 7, "no .git, no LST.sync, no tool leftovers, but the Kopie a prototype uses");
         let mut uploads: Vec<&str> = d.upload.iter().map(|u| u.0.as_str()).collect();
         uploads.sort();
         assert_eq!(
             uploads,
-            ["Units/neu.txt", "Units/rtw.e4p", "e4mod.key"],
+            ["Textures/_gradient - Kopie.tga", "Units/neu.txt", "Units/rtw.e4p", "e4mod.key"],
             "moved AUBMP files and duplicates go up once or not at all, e4mod files always"
         );
 
