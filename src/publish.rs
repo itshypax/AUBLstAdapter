@@ -18,9 +18,6 @@ use crate::{REG_GAME_DIR, adapter, read_setting, theme, write_setting};
 /// Players' saves and the dispatch config with their own server_path stay theirs.
 const KEEP: &[&str] = &["Save/**", "4_LST/*.cfg"];
 const CRED_TARGET: &str = "AUBLst Hub/Betreiberschluessel";
-/// Set by hand in the publisher's registry, beside the other Publish* values.
-const REG_WEBHOOK: &str = "PublishWebhook";
-const ANNOUNCED_CHANNEL: &str = "Stabil";
 
 #[derive(Debug, Default)]
 pub struct Delta {
@@ -216,16 +213,11 @@ struct Status {
     done: u64,
     total: u64,
     result: Option<Result<String, String>>,
-    /// A published release whose Discord post failed, for the resend button.
-    unsent: Option<Release>,
 }
 
-#[derive(Clone)]
 struct Release {
     server: String,
     key: String,
-    /// Discord webhook of the news channel; empty: no announcement.
-    webhook: String,
     mod_id: String,
     channel: String,
     version: String,
@@ -287,41 +279,15 @@ fn upload(r: &Release, files: &[(String, u64, String)], status: &Mutex<Status>) 
     set("Lege die Version an".into(), total, total);
     let body = json!({ "channel": r.channel, "version": r.version, "notes": r.notes, "manifest": r.manifest });
     mods::post_json(&http, &format!("{}/mods/{}/versions", r.server, r.mod_id), key, &body)?;
-    mods::post_json(&http, &format!("{}/mods/{}/versions/{}/publish", r.server, r.mod_id, r.version), key, &json!({}))?;
+    let published = mods::post_json(&http, &format!("{}/mods/{}/versions/{}/publish", r.server, r.mod_id, r.version), key, &json!({}))?;
     let count = if missing.len() == 1 { "1 Datei".to_string() } else { format!("{} Dateien", missing.len()) };
     let mut done = format!("{} {} ist im Kanal {} veröffentlicht, {count} hochgeladen", r.mod_id, r.version, r.channel);
-    // The version is out either way; a failed post gets logged and can be sent again.
-    if let Err(e) = announce(r) {
+    // The server posts the changelog to Discord; the version is out even when that fails.
+    if let Some(e) = published["discord_error"].as_str() {
         adapter::log_error(&format!("Discord-Meldung zu {} {} fehlgeschlagen: {e}", r.mod_id, r.version));
-        done += &format!(". Discord-Meldung fehlgeschlagen: {e}");
-        status.lock().unwrap().unsent = Some(r.clone());
+        done += &format!(". Discord-Meldung fehlgeschlagen: {e}. Erneut senden geht in der Zentrale unter Downloads");
     }
     Ok(done)
-}
-
-/// Only the stable channel goes to the news channel: test versions are for testers with a code.
-fn announce(r: &Release) -> Result<(), String> {
-    if r.webhook.is_empty() || r.channel != ANNOUNCED_CHANNEL {
-        return Ok(());
-    }
-    let mut res = mods::agent(Duration::from_secs(20))
-        .post(&r.webhook)
-        .send_json(announcement(&r.version, &r.notes))
-        .map_err(|e| e.to_string())?;
-    match res.status().as_u16() {
-        200..=299 => Ok(()),
-        s => Err(format!("Discord antwortet {s} {}", res.body_mut().read_to_string().unwrap_or_default().trim())),
-    }
-}
-
-fn announcement(version: &str, notes: &str) -> Value {
-    // An embed description holds 4096 characters.
-    let notes: String = notes.chars().take(3900).collect();
-    json!({ "embeds": [{
-        "title": format!("Auenburg+ {version}"),
-        "description": format!("**Changelog**\n{notes}"),
-        "color": 0xC8102E,
-    }] })
 }
 
 // ------------------------------------------------------------------ window
@@ -459,7 +425,6 @@ impl PublishApp {
         let release = Release {
             server: mods::server(),
             key,
-            webhook: read_setting(REG_WEBHOOK, "").trim().into(),
             mod_id: self.mod_id.trim().into(),
             channel: self.channel.trim().into(),
             version: self.version.trim().into(),
@@ -642,7 +607,7 @@ impl eframe::App for PublishApp {
                     self.publish();
                 }
             });
-            let mut s = self.status.lock().unwrap();
+            let s = self.status.lock().unwrap();
             if self.busy && s.result.is_none() {
                 let share = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
                 ui.add(theme::progress(share, s.text.as_str()));
@@ -654,27 +619,6 @@ impl eframe::App for PublishApp {
                     Err(e) => (theme::BAD_TEXT, e.as_str()),
                 };
                 ui.label(RichText::new(text).color(color));
-            }
-            let resend = s.unsent.clone().filter(|_| !self.busy);
-            if let Some(release) = resend
-                && ui.button("Discord-Meldung erneut senden").clicked()
-            {
-                self.busy = true;
-                (s.result, s.text, s.done, s.total) = (None, "Sende die Discord-Meldung".into(), 0, 0);
-                let status = self.status.clone();
-                std::thread::spawn(move || {
-                    let result = announce(&release)
-                        .map(|()| format!("Discord-Meldung zu {} gesendet", release.version))
-                        .map_err(|e| {
-                            adapter::log_error(&format!("Discord-Meldung zu {} {} fehlgeschlagen: {e}", release.mod_id, release.version));
-                            format!("Discord-Meldung fehlgeschlagen: {e}")
-                        });
-                    let mut s = status.lock().unwrap();
-                    if result.is_ok() {
-                        s.unsent = None;
-                    }
-                    s.result = Some(result);
-                });
             }
             let finished = self.busy && s.result.is_some();
             let published = matches!(s.result, Some(Ok(_)));
@@ -708,15 +652,6 @@ pub fn run() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_announcement_carries_version_and_changelog_and_stays_in_discords_limit() {
-        let v = announcement("0.2.3", "- Neuer AB-AS");
-        assert_eq!(v["embeds"][0]["title"], "Auenburg+ 0.2.3");
-        assert_eq!(v["embeds"][0]["description"], "**Changelog**\n- Neuer AB-AS");
-        let long = announcement("1", &"ä".repeat(5000));
-        assert!(long["embeds"][0]["description"].as_str().unwrap().chars().count() <= 4096);
-    }
 
     #[test]
     fn the_next_version_follows_the_highest_published_one() {
