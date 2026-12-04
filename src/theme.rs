@@ -69,6 +69,10 @@ pub mod icon {
     pub const DOWNLOAD: &str = "\u{E20C}";
     pub const REFRESH: &str = "\u{E036}";
     pub const DISCORD: &str = "\u{E61A}";
+    pub const HEADSET: &str = "\u{E584}";
+    pub const PACKAGE: &str = "\u{E390}";
+    pub const GAME: &str = "\u{E26E}";
+    pub const NEWS: &str = "\u{E344}";
 }
 
 pub fn with_icon(icon: &str, text: &str) -> String {

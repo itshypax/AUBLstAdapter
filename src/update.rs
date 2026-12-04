@@ -9,8 +9,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::adapter::{Level, Shared, log_error};
+use crate::mods::Release;
 
 const LATEST: &str = "https://api.github.com/repos/itshypax/AUBLstAdapter/releases/latest";
+const RELEASES: &str = "https://api.github.com/repos/itshypax/AUBLstAdapter/releases?per_page=10";
 pub const EXE_NAME: &str = "AUBPlusHub.exe";
 /// Names the hub had before; a self-update keeps the file name, so the new version renames itself.
 const OLD_NAMES: [&str; 3] = ["AUBLstHub.exe", "AUBLstAdapter.exe", "emlst-adapter.exe"];
@@ -25,7 +27,7 @@ fn version(tag: &str) -> Option<Vec<u32>> {
     tag.trim_start_matches('v').split('.').map(|part| part.parse().ok()).collect()
 }
 
-fn newer(tag: &str, current: &str) -> bool {
+pub fn newer(tag: &str, current: &str) -> bool {
     matches!((version(tag), version(current)), (Some(tag), Some(current)) if tag > current)
 }
 
@@ -94,6 +96,35 @@ fn remove_old(exe: &Path) -> bool {
     false
 }
 
+/// The hub's last releases for the news page, newest first.
+pub fn history() -> Result<Vec<Release>, String> {
+    let http: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
+    let list: Value = http
+        .get(RELEASES)
+        .header("User-Agent", "AUBLstAdapter")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .and_then(|mut res| res.body_mut().read_json())
+        .map_err(|e| format!("{RELEASES}: {e}"))?;
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["draft"] != true && r["prerelease"] != true)
+        .map(|r| Release {
+            version: text(&r["tag_name"]).trim_start_matches('v').to_string(),
+            notes: changelog(r["body"].as_str().unwrap_or_default()),
+            published_at: text(&r["published_at"]),
+        })
+        .collect())
+}
+
+/// release.yml puts the changelog above the download check, which is no news.
+fn changelog(body: &str) -> String {
+    body.split("## Download prüfen").next().unwrap_or_default().trim().to_string()
+}
+
 /// Windows lets a running exe be renamed but not overwritten, so it moves aside first.
 fn swap(exe: &Path, new: &Path) -> io::Result<()> {
     let old = exe.with_extension("old");
@@ -151,6 +182,14 @@ mod tests {
         assert!(!newer("v1.2.9", "1.3.0"));
         assert!(!newer("v1.4.0-beta", "1.3.0"));
         assert!(!newer("", "1.3.0"));
+    }
+
+    #[test]
+    fn changelog_stops_at_the_download_check() {
+        let body = "- Show the news\r\n- Fix the rail\r\n\r\n## Download prüfen\r\n\r\nSHA-256: `abc`";
+        assert_eq!(changelog(body), "- Show the news\r\n- Fix the rail");
+        assert_eq!(changelog("## Download prüfen\n\nSHA-256: `abc`"), "");
+        assert_eq!(changelog(""), "");
     }
 
     #[test]

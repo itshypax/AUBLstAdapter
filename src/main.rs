@@ -3,6 +3,7 @@
 mod adapter;
 mod gamecfg;
 mod mods;
+mod notes;
 mod publish;
 mod setup;
 mod theme;
@@ -28,6 +29,7 @@ const REG_GAME_DIR: &str = "SelectedFolderPath";
 const REG_CONFIG: &str = "SelectedConfigPath";
 const REG_MOD_CODES: &str = "ModAccessCodes";
 const REG_MOD_CHANNEL: &str = "ModChannel";
+const REG_NEWS_SEEN: &str = "NewsSeen";
 const DEFAULT_GAME_DIR: &str = r"C:\Program Files\sixteentons entertainment\Emergency4";
 const DEFAULT_SYNC_FILE: &str = "input.txt";
 const BIG_BUTTON: Vec2 = vec2(150.0, 40.0);
@@ -105,7 +107,31 @@ enum Tab {
     Dispatch,
     Submod,
     Game,
+    News,
 }
+
+impl Tab {
+    const ALL: [(Tab, &'static str, &'static str); 4] = [
+        (Tab::Dispatch, icon::HEADSET, "Leitstelle"),
+        (Tab::Submod, icon::PACKAGE, "Submod"),
+        (Tab::Game, icon::GAME, "Spiel"),
+        (Tab::News, icon::NEWS, "News"),
+    ];
+
+    /// Heading and one line under it, shown above the page.
+    fn heading(self) -> (&'static str, &'static str) {
+        match self {
+            Tab::Dispatch => ("Leitstelle", "Spiel mit der Web-Leitstelle verbinden"),
+            Tab::Submod => ("Submod", "Auenburg+ installieren und aktuell halten"),
+            Tab::Game => ("Spiel", "Ordner, Config und Einstellungen von EM4"),
+            Tab::News => ("Neuigkeiten", "Was sich in Auenburg+ und im Hub geändert hat"),
+        }
+    }
+}
+
+/// One entry of the news page: where it comes from, the release, and whether it's newer
+/// than what runs here.
+type News = (&'static str, mods::Release, bool);
 
 /// (colour, name, detail, what the folded status says when this row is the problem)
 type StatusRow = (Color32, &'static str, String, &'static str);
@@ -157,6 +183,12 @@ struct AdapterApp {
     job_result: Option<Result<String, String>>,
     installed: Option<mods::Installed>,
     installed_checked: Option<Instant>,
+    /// The hub's own releases from GitHub; the submod's come with the catalog.
+    hub_news: Arc<Mutex<Vec<mods::Release>>>,
+    /// "Auenburg+ 0.3.0" or "Hub 2.6.6", the entry open on the news page.
+    news_pick: Option<String>,
+    /// Date of the newest entry the news page has shown, for the dot in the rail.
+    news_seen: String,
 }
 
 impl AdapterApp {
@@ -212,6 +244,9 @@ impl AdapterApp {
             job_result: None,
             installed: None,
             installed_checked: None,
+            hub_news: Arc::default(),
+            news_pick: None,
+            news_seen: read_setting(REG_NEWS_SEEN, ""),
         };
         app.check_game_dir();
         app.reload_config();
@@ -224,6 +259,11 @@ impl AdapterApp {
     /// Asks GitHub for a new hub and the mod server for new submod versions.
     fn check_updates(&mut self) {
         self.load_catalog();
+        let news = self.hub_news.clone();
+        std::thread::spawn(move || match update::history() {
+            Ok(list) => *news.lock().unwrap() = list,
+            Err(e) => log_error(&format!("Hub-Neuigkeiten: {e}")),
+        });
         let idle = self.update.lock().unwrap().is_none() && !self.update_busy.swap(true, Ordering::SeqCst);
         if idle {
             self.update_auto = false;
@@ -540,13 +580,69 @@ impl AdapterApp {
         ]
     }
 
-    /// The window draws its own title bar, so the tabs sit in it as in a game launcher.
-    fn title_bar(&mut self, ui: &mut Ui, rows: &[StatusRow; 4]) {
-        // Under every widget of the bar: whatever isn't a button moves the window.
+    /// Lets whatever isn't a button in `ui` move the window, as a title bar would.
+    fn drag_window(ui: &mut Ui) {
         let drag = ui.interact(ui.max_rect(), ui.scope_id().with("drag"), egui::Sense::click_and_drag());
         if drag.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+    }
+
+    /// The pages as a narrow column of icons, as in a game launcher.
+    fn rail(&mut self, ui: &mut Ui) {
+        Self::drag_window(ui);
+        let edge = ui.max_rect().left();
+        let behind = self.update_available().then(|| self.versions_behind());
+        let news_dot = self.tab != Tab::News && self.news().first().is_some_and(|n| n.1.published_at > self.news_seen);
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add_space(12.0);
+            if let Some(logo) = &self.logo {
+                ui.add(egui::Image::from_texture((logo.id(), vec2(30.0, 30.0))).corner_radius(4));
+            }
+            ui.add_space(14.0);
+            for (tab, glyph, label) in Tab::ALL {
+                let (rect, item) = ui.allocate_exact_size(vec2(58.0, 54.0), egui::Sense::click());
+                let on = self.tab == tab;
+                let painter = ui.painter();
+                if on {
+                    painter.rect_filled(rect, 6, theme::BOX);
+                    let bar = egui::Rect::from_min_size(egui::pos2(edge, rect.top() + 12.0), vec2(3.0, rect.height() - 24.0));
+                    painter.rect_filled(bar, 0, theme::ACCENT);
+                } else if item.hovered() {
+                    painter.rect_filled(rect, 6, theme::BOX.gamma_multiply(0.6));
+                }
+                let color = if on { theme::STRONG } else if item.hovered() { theme::TEXT } else { theme::DIM };
+                painter.text(rect.center_top() + vec2(0.0, 19.0), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(20.0), color);
+                painter.text(rect.center_top() + vec2(0.0, 41.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), color);
+                let corner = rect.center_top() + vec2(13.0, 9.0);
+                match (tab, behind) {
+                    (Tab::Submod, Some(Some(n))) => {
+                        let text = if n > 9 { "9+".to_string() } else { n.to_string() };
+                        let galley = painter.layout_no_wrap(text, egui::FontId::new(10.0, theme::bold()), Color32::WHITE);
+                        let size = vec2((galley.size().x + 8.0).max(16.0), 16.0);
+                        let badge = egui::Rect::from_center_size(corner, size);
+                        painter.rect_filled(badge, 8.0, theme::ACCENT);
+                        painter.galley(badge.center() - galley.size() / 2.0, galley, Color32::WHITE);
+                    }
+                    (Tab::Submod, Some(None)) => {
+                        painter.circle_filled(corner, 3.5, theme::ACCENT);
+                    }
+                    (Tab::News, _) if news_dot => {
+                        painter.circle_filled(corner, 3.5, theme::ACCENT);
+                    }
+                    _ => {}
+                }
+                if item.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    /// Above the page: its name, the connection and the window buttons.
+    fn header(&mut self, ui: &mut Ui, rows: &[StatusRow; 4]) {
+        Self::drag_window(ui);
         // Like the connection note in the AUBLst top bar: icon and coloured text, no frame.
         let (color, text) = if self.session.is_none() {
             (theme::DIM, "Getrennt")
@@ -558,55 +654,14 @@ impl AdapterApp {
             (if rows.iter().all(|r| r.0 == theme::GOOD) { theme::GOOD_TEXT } else { theme::WARN_TEXT }, "Verbunden")
         };
         let wifi = if color == theme::GOOD_TEXT { icon::WIFI } else { icon::WIFI_OFF };
-        let update = self.update_available();
-        let behind = self.versions_behind();
         let hub_update = self.update.lock().unwrap().as_ref().map(|r| r.version.clone());
+        let (title, subtitle) = self.tab.heading();
         let bar = ui.max_rect();
         ui.horizontal(|ui| {
             ui.set_min_height(bar.height());
-            // Built like the AUBLst frontend's wordmark: logo, name bold, the "+" in the logo's red.
-            if let Some(logo) = &self.logo {
-                ui.add(egui::Image::from_texture((logo.id(), vec2(26.0, 26.0))).corner_radius(4));
-            }
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let mark = |text: &str, family, color| {
-                    let text = RichText::new(text).size(17.0).family(family).extra_letter_spacing(0.5).color(color);
-                    egui::Label::new(text).selectable(false)
-                };
-                ui.add(mark("Auenburg", theme::bold(), theme::STRONG));
-                ui.add(mark("+", theme::bold(), theme::ACCENT));
-            });
-            ui.add_space(24.0);
-            for (tab, label) in [(Tab::Dispatch, "Leitstelle"), (Tab::Submod, "Submod"), (Tab::Game, "Spiel")] {
-                let on = self.tab == tab;
-                let text = RichText::new(label).size(14.0).color(if on { theme::STRONG } else { theme::DIM });
-                let tab_label = ui.add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false));
-                let badge = tab == Tab::Submod && update;
-                match behind.filter(|_| badge) {
-                    Some(n) => {
-                        let text = if n > 9 { "9+".to_string() } else { n.to_string() };
-                        let galley = ui.painter().layout_no_wrap(text, egui::FontId::new(10.0, theme::bold()), Color32::WHITE);
-                        let size = vec2((galley.size().x + 8.0).max(16.0), 16.0);
-                        let rect = egui::Rect::from_min_size(tab_label.rect.right_top() + vec2(3.0, -6.0), size);
-                        ui.painter().rect_filled(rect, 8.0, theme::ACCENT);
-                        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
-                        ui.add_space(size.x);
-                    }
-                    None if badge => {
-                        ui.painter().circle_filled(tab_label.rect.right_top() + vec2(4.0, 2.0), 3.5, theme::ACCENT);
-                    }
-                    None => {}
-                }
-                let underline = if on { Some(theme::ACCENT) } else { tab_label.hovered().then_some(theme::BORDER) };
-                if let Some(color) = underline {
-                    ui.painter().hline(tab_label.rect.x_range().expand(6.0), bar.bottom() - 1.0, Stroke::new(2.0, color));
-                }
-                if tab_label.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.tab = tab;
-                }
-                ui.add_space(18.0);
-            }
+            ui.label(RichText::new(title).size(18.0).family(theme::semibold()).color(theme::STRONG));
+            ui.add_space(4.0);
+            ui.label(RichText::new(subtitle).size(12.0).color(theme::DIM));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let bar_button = |ui: &mut Ui, glyph: &str, hover: &str| {
@@ -1101,7 +1156,7 @@ impl AdapterApp {
             ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let can_repair = self.installed.is_some() && lock.is_none() && !running;
             if ui.add_enabled(can_repair, egui::Button::new("Reparieren")).on_hover_text(REPAIR_HINT).clicked() {
                 self.start_job(channel.clone(), false);
@@ -1171,20 +1226,90 @@ impl AdapterApp {
                     ui.separator();
                     ui.add_space(4.0);
                 }
-                let date = release.published_at.get(..10).and_then(|d| {
-                    let p: Vec<&str> = d.split('-').collect();
-                    (p.len() == 3).then(|| format!(", {}.{}.{}", p[2], p[1], p[0]))
-                });
                 ui.horizontal(|ui| {
+                    let date = german_date(&release.published_at).map(|d| format!(", {d}"));
                     let head = format!("{}{}", release.version, date.unwrap_or_default());
                     ui.label(RichText::new(head).family(theme::semibold()).color(theme::STRONG));
                     if n < fresh {
                         ui.label(RichText::new("Neu").size(11.0).family(theme::bold()).color(theme::ACCENT));
                     }
                 });
-                let notes = if release.notes.trim().is_empty() { "Keine Hinweise zu dieser Version." } else { release.notes.as_str() };
-                ui.add(egui::Label::new(RichText::new(notes).color(theme::TEXT)).wrap());
+                if release.notes.trim().is_empty() {
+                    ui.label(RichText::new("Keine Hinweise zu dieser Version.").color(theme::DIM));
+                } else {
+                    notes_view(ui, &release.notes);
+                }
             }
+        });
+    }
+
+    /// Submod and hub releases in one list, newest first.
+    fn news(&self) -> Vec<News> {
+        let fresh = self.versions_behind().unwrap_or(0);
+        let submod = self.selected_channel().map(|c| c.history).unwrap_or_default();
+        let mut list: Vec<News> = submod.into_iter().enumerate().map(|(n, r)| ("Auenburg+", r, n < fresh)).collect();
+        for r in self.hub_news.lock().unwrap().iter() {
+            let newer = update::newer(&r.version, env!("CARGO_PKG_VERSION"));
+            list.push(("Hub", r.clone(), newer));
+        }
+        // GitHub and the mod server both write ISO dates, so the text sorts by time.
+        list.sort_by(|a, b| b.1.published_at.cmp(&a.1.published_at));
+        list
+    }
+
+    fn news_page(&mut self, ui: &mut Ui, list_rect: egui::Rect, body_rect: egui::Rect) {
+        let news = self.news();
+        if let Some(first) = news.first().filter(|n| n.1.published_at > self.news_seen) {
+            self.news_seen = first.1.published_at.clone();
+            write_setting(REG_NEWS_SEEN, &self.news_seen);
+        }
+        let key = |n: &News| format!("{} {}", n.0, n.1.version);
+        let pick = self.news_pick.clone().filter(|k| news.iter().any(|n| key(n) == *k));
+        let pick = pick.or_else(|| news.first().map(key));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+            card(ui, "Versionen", |ui| {
+                if news.is_empty() {
+                    ui.label(RichText::new("Noch nichts geladen.").color(theme::DIM));
+                }
+                egui::ScrollArea::vertical().id_salt("news_list").auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for n in &news {
+                        let on = pick.as_deref() == Some(key(n).as_str());
+                        let (rect, item) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::click());
+                        let painter = ui.painter();
+                        if on || item.hovered() {
+                            painter.rect_filled(rect, 5, if on { theme::BUTTON } else { theme::BOX });
+                        }
+                        let left = rect.left_top() + vec2(10.0, 6.0);
+                        let version = painter.text(left, egui::Align2::LEFT_TOP, &n.1.version, egui::FontId::new(13.0, theme::semibold()), theme::STRONG);
+                        let tag_color = if n.0 == "Hub" { theme::LINK } else { theme::ACCENT };
+                        let tag = painter.text(version.right_top() + vec2(7.0, 2.0), egui::Align2::LEFT_TOP, n.0, egui::FontId::proportional(10.5), tag_color);
+                        if n.2 {
+                            painter.text(tag.right_top() + vec2(7.0, 0.0), egui::Align2::LEFT_TOP, "Neu", egui::FontId::new(10.5, theme::bold()), theme::ACCENT);
+                        }
+                        let date = german_date(&n.1.published_at).unwrap_or_default();
+                        painter.text(left + vec2(0.0, 18.0), egui::Align2::LEFT_TOP, date, egui::FontId::proportional(11.0), theme::DIM);
+                        if item.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.news_pick = Some(key(n));
+                        }
+                    }
+                });
+            });
+        });
+        let Some(open) = news.iter().find(|n| Some(key(n)) == pick) else { return };
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+            card(ui, &key(open), |ui| {
+                egui::ScrollArea::vertical().id_salt("news_body").auto_shrink([false, true]).show(ui, |ui| {
+                    if let Some(date) = german_date(&open.1.published_at) {
+                        ui.label(RichText::new(format!("Version {}, {date}", open.1.version)).family(theme::semibold()).color(theme::STRONG));
+                    }
+                    if open.1.notes.trim().is_empty() {
+                        ui.label(RichText::new("Keine Hinweise zu dieser Version.").color(theme::DIM));
+                    } else {
+                        notes_view(ui, &open.1.notes);
+                    }
+                });
+            });
         });
     }
 
@@ -1504,6 +1629,12 @@ fn backdrop(ui: &Ui, bg: &egui::TextureHandle) {
     painter.add(shade);
 }
 
+/// "2026-12-04T10:00:00Z" as "04.12.2026".
+fn german_date(iso: &str) -> Option<String> {
+    let p: Vec<&str> = iso.get(..10)?.split('-').collect();
+    (p.len() == 3).then(|| format!("{}.{}.{}", p[2], p[1], p[0]))
+}
+
 /// Left and right column of `rect` with a gap between, `share` of the width on the left.
 fn columns(rect: egui::Rect, share: f32) -> (egui::Rect, egui::Rect) {
     const GAP: f32 = 14.0;
@@ -1524,6 +1655,42 @@ fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
             ui.label(RichText::new(title.to_uppercase()).size(11.0).family(theme::semibold()).color(theme::DIM));
             add(ui);
         });
+}
+
+/// Release notes with their sections and points, see notes.rs.
+fn notes_view(ui: &mut Ui, text: &str) {
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let rich = |line: &str| {
+        let mut job = egui::text::LayoutJob::default();
+        for (part, bold) in notes::spans(line) {
+            let (family, color) = if bold { (theme::semibold(), theme::STRONG) } else { (egui::FontFamily::Proportional, theme::TEXT) };
+            job.append(part, 0.0, egui::TextFormat { font_id: egui::FontId::new(size, family), color, ..Default::default() });
+        }
+        egui::Label::new(job).wrap()
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (n, block) in notes::parse(text).into_iter().enumerate() {
+            match block {
+                notes::Block::Heading(title) => {
+                    if n > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.label(RichText::new(title).family(theme::semibold()).color(theme::STRONG));
+                }
+                notes::Block::Point(line) => {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("•").color(theme::ACCENT));
+                        ui.vertical(|ui| ui.add(rich(&line)));
+                    });
+                }
+                notes::Block::Text(line) => {
+                    ui.add(rich(&line));
+                }
+            }
+        }
+    });
 }
 
 /// One box per character. `filled` paints them in the connected green.
@@ -1633,10 +1800,17 @@ impl eframe::App for AdapterApp {
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
         ui.spacing_mut().button_padding = vec2(10.0, 5.0);
         let bar = |m: Margin| egui::Frame::new().fill(theme::CHROME).inner_margin(m);
+        egui::Panel::left("rail")
+            .frame(bar(Margin::ZERO))
+            .exact_size(72.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .show(ui, |ui| self.rail(ui));
         egui::Panel::top("title")
-            .frame(bar(Margin { left: 14, right: 6, top: 0, bottom: 0 }))
-            .exact_size(44.0)
-            .show(ui, |ui| self.title_bar(ui, &rows));
+            .frame(bar(Margin { left: 18, right: 6, top: 0, bottom: 0 }))
+            .exact_size(48.0)
+            .show_separator_line(false)
+            .show(ui, |ui| self.header(ui, &rows));
         // No line above the bottom bar: the picture fades into it.
         egui::Panel::bottom("bar")
             .frame(bar(Margin::symmetric(14, 10)))
@@ -1646,8 +1820,13 @@ impl eframe::App for AdapterApp {
             if let Some(bg) = &self.background {
                 backdrop(ui, bg);
             }
-            let share = if self.tab == Tab::Game { 0.5 } else { 0.46 };
-            let (left, right) = columns(ui.max_rect().shrink(18.0), share);
+            let page = ui.max_rect().shrink(18.0);
+            let share = match self.tab {
+                Tab::Game => 0.5,
+                Tab::News => 230.0 / page.width(),
+                _ => 0.46,
+            };
+            let (left, right) = columns(page, share);
             let in_rect = |rect| egui::UiBuilder::new().max_rect(rect);
             match self.tab {
                 Tab::Dispatch => {
@@ -1683,6 +1862,7 @@ impl eframe::App for AdapterApp {
                         });
                     });
                 }
+                Tab::News => self.news_page(ui, left, right),
             }
         });
         let ctx = ui.ctx().clone();
@@ -1717,7 +1897,8 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Auenburg+ Hub")
         .with_decorations(false)
-        .with_inner_size([960.0, 600.0])
+        // 960 for the pages plus the rail.
+        .with_inner_size([1032.0, 600.0])
         .with_min_inner_size([820.0, 520.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO) {
         viewport = viewport.with_icon(icon);
