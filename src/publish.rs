@@ -587,54 +587,61 @@ impl PublishApp {
 impl eframe::App for PublishApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(16)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-            ui.label(RichText::new("Version veröffentlichen").size(18.0).color(theme::STRONG));
-            ui.label(RichText::new(format!("Server: {}", mods::server())).size(11.5).color(theme::DIM));
-            self.form(ui);
-            self.summary(ui);
-            let has_delta = matches!(self.delta.lock().unwrap().as_ref(), Some(Ok(_)));
-            let computing = Arc::strong_count(&self.delta) > 1;
-            let ready = has_delta
-                && self.key.is_some()
-                && !self.busy
-                && self.target_ok()
-                && [&self.version, &self.channel, &self.mod_id, &self.base_label].iter().all(|v| !v.trim().is_empty());
-            ui.horizontal(|ui| {
-                let can_compute = !self.busy && !computing && self.folder != self.base_folder;
-                if ui.add_enabled(can_compute, egui::Button::new("Delta berechnen")).clicked() {
-                    self.compute();
-                }
-                let label = RichText::new("Hochladen und veröffentlichen").color(theme::ON_PRIMARY);
-                let hover = "Erst das Delta berechnen und Version, Kanal, AUBMP-Version und Schlüssel angeben.";
-                if ui.add_enabled(ready, egui::Button::new(label).fill(theme::PRIMARY)).on_disabled_hover_text(hover).clicked() {
-                    self.publish();
-                }
-            });
-            let s = self.status.lock().unwrap();
-            if self.busy && s.result.is_none() {
-                let share = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
-                ui.add(theme::progress(share, s.text.as_str()));
-                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            // Long release notes push the buttons below the window edge.
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.page(ui));
+        });
+    }
+}
+
+impl PublishApp {
+    fn page(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        ui.label(RichText::new("Version veröffentlichen").size(18.0).color(theme::STRONG));
+        ui.label(RichText::new(format!("Server: {}", mods::server())).size(11.5).color(theme::DIM));
+        self.form(ui);
+        self.summary(ui);
+        let has_delta = matches!(self.delta.lock().unwrap().as_ref(), Some(Ok(_)));
+        let computing = Arc::strong_count(&self.delta) > 1;
+        let ready = has_delta
+            && self.key.is_some()
+            && !self.busy
+            && self.target_ok()
+            && [&self.version, &self.channel, &self.mod_id, &self.base_label].iter().all(|v| !v.trim().is_empty());
+        ui.horizontal(|ui| {
+            let can_compute = !self.busy && !computing && self.folder != self.base_folder;
+            if ui.add_enabled(can_compute, egui::Button::new("Delta berechnen")).clicked() {
+                self.compute();
             }
-            if let Some(result) = &s.result {
-                let (color, text) = match result {
-                    Ok(t) => (theme::GOOD_TEXT, t.as_str()),
-                    Err(e) => (theme::BAD_TEXT, e.as_str()),
-                };
-                ui.label(RichText::new(text).color(color));
-            }
-            let finished = self.busy && s.result.is_some();
-            let published = matches!(s.result, Some(Ok(_)));
-            drop(s);
-            if finished {
-                self.busy = false;
-                if published {
-                    // Suggests the number after the one just published.
-                    self.version.clear();
-                    self.load_versions();
-                }
+            let label = RichText::new("Hochladen und veröffentlichen").color(theme::ON_PRIMARY);
+            let hover = "Erst das Delta berechnen und Version, Kanal, AUBMP-Version und Schlüssel angeben.";
+            if ui.add_enabled(ready, egui::Button::new(label).fill(theme::PRIMARY)).on_disabled_hover_text(hover).clicked() {
+                self.publish();
             }
         });
+        let s = self.status.lock().unwrap();
+        if self.busy && s.result.is_none() {
+            let share = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
+            ui.add(theme::progress(share, s.text.as_str()));
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        if let Some(result) = &s.result {
+            let (color, text) = match result {
+                Ok(t) => (theme::GOOD_TEXT, t.as_str()),
+                Err(e) => (theme::BAD_TEXT, e.as_str()),
+            };
+            ui.label(RichText::new(text).color(color));
+        }
+        let finished = self.busy && s.result.is_some();
+        let published = matches!(s.result, Some(Ok(_)));
+        drop(s);
+        if finished {
+            self.busy = false;
+            if published {
+                // Suggests the number after the one just published.
+                self.version.clear();
+                self.load_versions();
+            }
+        }
     }
 }
 
