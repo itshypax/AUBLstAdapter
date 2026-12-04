@@ -3,6 +3,7 @@
 mod adapter;
 mod gamecfg;
 mod mods;
+mod notes;
 mod publish;
 mod setup;
 mod theme;
@@ -1182,8 +1183,11 @@ impl AdapterApp {
                         ui.label(RichText::new("Neu").size(11.0).family(theme::bold()).color(theme::ACCENT));
                     }
                 });
-                let notes = if release.notes.trim().is_empty() { "Keine Hinweise zu dieser Version." } else { release.notes.as_str() };
-                ui.add(egui::Label::new(RichText::new(notes).color(theme::TEXT)).wrap());
+                if release.notes.trim().is_empty() {
+                    ui.label(RichText::new("Keine Hinweise zu dieser Version.").color(theme::DIM));
+                } else {
+                    notes_view(ui, &release.notes);
+                }
             }
         });
     }
@@ -1524,6 +1528,42 @@ fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
             ui.label(RichText::new(title.to_uppercase()).size(11.0).family(theme::semibold()).color(theme::DIM));
             add(ui);
         });
+}
+
+/// Release notes with their sections and points, see notes.rs.
+fn notes_view(ui: &mut Ui, text: &str) {
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let rich = |line: &str| {
+        let mut job = egui::text::LayoutJob::default();
+        for (part, bold) in notes::spans(line) {
+            let (family, color) = if bold { (theme::semibold(), theme::STRONG) } else { (egui::FontFamily::Proportional, theme::TEXT) };
+            job.append(part, 0.0, egui::TextFormat { font_id: egui::FontId::new(size, family), color, ..Default::default() });
+        }
+        egui::Label::new(job).wrap()
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (n, block) in notes::parse(text).into_iter().enumerate() {
+            match block {
+                notes::Block::Heading(title) => {
+                    if n > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.label(RichText::new(title).family(theme::semibold()).color(theme::STRONG));
+                }
+                notes::Block::Point(line) => {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("•").color(theme::ACCENT));
+                        ui.vertical(|ui| ui.add(rich(&line)));
+                    });
+                }
+                notes::Block::Text(line) => {
+                    ui.add(rich(&line));
+                }
+            }
+        }
+    });
 }
 
 /// One box per character. `filled` paints them in the connected green.

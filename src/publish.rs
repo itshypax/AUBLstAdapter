@@ -498,7 +498,10 @@ impl PublishApp {
             });
             ui.end_row();
             ui.label("Hinweise");
-            ui.add_enabled(!locked, egui::TextEdit::multiline(&mut self.notes).desired_rows(5).desired_width(320.0));
+            ui.vertical(|ui| {
+                ui.add_enabled(!locked, egui::TextEdit::multiline(&mut self.notes).desired_rows(8).desired_width(320.0));
+                ui.label(RichText::new("# Abschnitt, - Punkt, **fett**").size(11.0).color(theme::HINT));
+            });
             ui.end_row();
             ui.label("Schlüssel");
             ui.horizontal(|ui| match &self.key {
