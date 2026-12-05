@@ -124,7 +124,7 @@ pub fn sha256_reader(mut reader: impl Read) -> io::Result<String> {
     Ok(hex(ctx.finish().as_ref()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -592,6 +592,17 @@ impl Channel {
 pub struct Catalog {
     pub channels: Vec<Channel>,
     pub unknown_codes: Vec<String>,
+    pub login: LoginCheck,
+}
+
+/// What the server made of the login token sent along with the catalog request.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum LoginCheck {
+    /// No token was sent, or an older server does not know the field.
+    #[default]
+    NotSent,
+    Valid(String),
+    Rejected,
 }
 
 pub fn parse_catalog(v: &Value) -> Catalog {
@@ -624,11 +635,25 @@ pub fn parse_catalog(v: &Value) -> Catalog {
     }
     channels.retain(|c| folder_name(&c.folder) && !c.version.is_empty());
     let unknown_codes = v["unknown_codes"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
-    Catalog { channels, unknown_codes }
+    let login = match &v["login_name"] {
+        Value::String(name) => LoginCheck::Valid(name.clone()),
+        Value::Null if v.get("login_name").is_some() => LoginCheck::Rejected,
+        _ => LoginCheck::NotSent,
+    };
+    Catalog { channels, unknown_codes, login }
 }
 
-pub fn fetch_catalog(server: &str, codes: &[String]) -> Result<Catalog, String> {
-    post_json(&agent(Duration::from_secs(15)), &format!("{server}/mods/catalog"), None, &json!({ "codes": codes })).map(|v| parse_catalog(&v))
+/// The login token rides in the body like the codes; without one the field stays out.
+fn with_login(mut body: Value, login: Option<&str>) -> Value {
+    if let Some(token) = login {
+        body["login"] = json!(token);
+    }
+    body
+}
+
+pub fn fetch_catalog(server: &str, codes: &[String], login: Option<&str>) -> Result<Catalog, String> {
+    let body = with_login(json!({ "codes": codes }), login);
+    post_json(&agent(Duration::from_secs(15)), &format!("{server}/mods/catalog"), None, &body).map(|v| parse_catalog(&v))
 }
 
 /// Progress of an install or repair, read by the Submod tab.
@@ -654,7 +679,7 @@ fn fetch_http(http: &ureq::Agent) -> impl FnMut(&Entry, &mut dyn Write) -> Resul
 }
 
 /// Install, update or repair (`trust` off) in a worker thread; `job` carries the progress.
-pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathBuf, cache_file: PathBuf, trust: bool, job: Arc<Mutex<Job>>) {
+pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathBuf, cache_file: PathBuf, trust: bool, login: Option<String>, job: Arc<Mutex<Job>>) {
     let set = |phase: &str, done: u64, total: u64| {
         let mut j = job.lock().unwrap();
         (j.phase, j.done, j.total) = (phase.into(), done, total);
@@ -663,7 +688,7 @@ pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathB
         set("Lade das Manifest", 0, 0);
         let http = agent(Duration::from_secs(600));
         let url = format!("{server}/mods/{}/versions/{}/manifest", channel.mod_id, channel.version);
-        let manifest = parse_manifest(&post_json(&http, &url, None, &json!({ "codes": codes }))?)?;
+        let manifest = parse_manifest(&post_json(&http, &url, None, &with_login(json!({ "codes": codes }), login.as_deref()))?)?;
         if manifest.folder != channel.folder {
             return Err("Das Manifest nennt einen anderen Mod-Ordner als der Katalog".into());
         }
@@ -708,6 +733,14 @@ pub fn run(server: String, codes: Vec<String>, channel: Channel, game_dir: PathB
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_catalog_tells_what_became_of_the_login() {
+        use super::{LoginCheck, parse_catalog};
+        assert_eq!(parse_catalog(&serde_json::json!({ "mods": [], "login_name": "Hypax" })).login, LoginCheck::Valid("Hypax".into()));
+        assert_eq!(parse_catalog(&serde_json::json!({ "mods": [], "login_name": null })).login, LoginCheck::Rejected);
+        assert_eq!(parse_catalog(&serde_json::json!({ "mods": [] })).login, LoginCheck::NotSent);
+    }
+
     use super::*;
 
     fn temp(name: &str) -> PathBuf {

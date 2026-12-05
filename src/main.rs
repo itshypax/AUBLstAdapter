@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adapter;
+mod cred;
+// Not called until the login UI lands.
+#[allow(dead_code)]
+mod discord;
 mod gamecfg;
 mod mods;
 mod notes;
@@ -954,7 +958,7 @@ impl AdapterApp {
         }
         busy.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
-            *slot.lock().unwrap() = Some(mods::fetch_catalog(&mods::server(), &codes));
+            *slot.lock().unwrap() = Some(mods::fetch_catalog(&mods::server(), &codes, None));
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -1040,7 +1044,7 @@ impl AdapterApp {
         let job = Arc::new(Mutex::new(mods::Job::default()));
         let (codes, game_dir, slot) = (self.codes.clone(), PathBuf::from(&self.game_dir), job.clone());
         let cache = adapter::beside_exe("hashcache.json");
-        std::thread::spawn(move || mods::run(mods::server(), codes, channel, game_dir, cache, trust, slot));
+        std::thread::spawn(move || mods::run(mods::server(), codes, channel, game_dir, cache, trust, None, slot));
         self.job = Some(job);
         self.job_result = None;
     }
