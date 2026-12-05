@@ -37,7 +37,7 @@ pub fn store(target: &str, secret: &str) -> Result<(), String> {
     };
     // SAFETY: every pointer in `cred` points into a buffer that lives until the call returns.
     if unsafe { CredWriteW(&cred, 0) } == 0 {
-        return Err(format!("Schlüssel nicht gespeichert: {}", std::io::Error::last_os_error()));
+        return Err(format!("Nicht gespeichert: {}", std::io::Error::last_os_error()));
     }
     Ok(())
 }
