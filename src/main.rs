@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adapter;
+mod cred;
+mod discord;
 mod gamecfg;
 mod mods;
 mod notes;
@@ -30,6 +32,7 @@ const REG_CONFIG: &str = "SelectedConfigPath";
 const REG_MOD_CODES: &str = "ModAccessCodes";
 const REG_MOD_CHANNEL: &str = "ModChannel";
 const REG_NEWS_SEEN: &str = "NewsSeen";
+const REG_DISCORD_JOIN: &str = "DiscordJoin";
 const DEFAULT_GAME_DIR: &str = r"C:\Program Files\sixteentons entertainment\Emergency4";
 const DEFAULT_SYNC_FILE: &str = "input.txt";
 const BIG_BUTTON: Vec2 = vec2(150.0, 40.0);
@@ -136,6 +139,8 @@ type News = (&'static str, mods::Release, bool);
 /// (colour, name, detail, what the folded status says when this row is the problem)
 type StatusRow = (Color32, &'static str, String, &'static str);
 
+type LoginSlot = Arc<Mutex<Option<Result<discord::Login, String>>>>;
+
 struct AdapterApp {
     pin: String,
     token: String,
@@ -189,6 +194,12 @@ struct AdapterApp {
     news_pick: Option<String>,
     /// Date of the newest entry the news page has shown, for the dot in the rail.
     news_seen: String,
+    /// The Discord login token; it lives in the Credential Manager, never in a log or text.
+    login: Option<String>,
+    login_name: Option<String>,
+    join_guild: bool,
+    login_job: Option<(Arc<AtomicBool>, LoginSlot)>,
+    login_note: Option<String>,
 }
 
 impl AdapterApp {
@@ -247,6 +258,11 @@ impl AdapterApp {
             hub_news: Arc::default(),
             news_pick: None,
             news_seen: read_setting(REG_NEWS_SEEN, ""),
+            login: cred::load(discord::CRED_TARGET),
+            login_name: None,
+            join_guild: read_setting(REG_DISCORD_JOIN, "1") != "0",
+            login_job: None,
+            login_note: None,
         };
         app.check_game_dir();
         app.reload_config();
@@ -948,13 +964,13 @@ impl AdapterApp {
 
     /// The last answer stays on screen while the server is asked again, unless it was an error.
     fn load_catalog(&self) {
-        let (slot, codes, busy) = (self.catalog.clone(), self.codes.clone(), self.catalog_busy.clone());
+        let (slot, codes, busy, login) = (self.catalog.clone(), self.codes.clone(), self.catalog_busy.clone(), self.login.clone());
         if matches!(*slot.lock().unwrap(), Some(Err(_))) {
             *slot.lock().unwrap() = None;
         }
         busy.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
-            *slot.lock().unwrap() = Some(mods::fetch_catalog(&mods::server(), &codes));
+            *slot.lock().unwrap() = Some(mods::fetch_catalog(&mods::server(), &codes, login.as_deref()));
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -1005,6 +1021,40 @@ impl AdapterApp {
             write_setting(REG_MOD_CODES, &self.codes.join("\n"));
             self.code_note = Some(format!("Der Code {} gehört zu keinem Kanal.", unknown.join(", ")));
         }
+        // Taken once, so a verdict is not acted on every frame.
+        let check = match self.catalog.lock().unwrap().as_mut() {
+            Some(Ok(c)) => {
+                let sent = c.sent_with.as_deref();
+                mods::current_verdict(std::mem::replace(&mut c.login, mods::LoginCheck::NotSent), sent, self.login.as_deref())
+            }
+            _ => mods::LoginCheck::NotSent,
+        };
+        match check {
+            mods::LoginCheck::Valid(name) => self.login_name = Some(name),
+            mods::LoginCheck::Rejected => {
+                cred::forget(discord::CRED_TARGET);
+                self.login = None;
+                self.login_name = None;
+                self.login_note = Some("Die Discord-Anmeldung ist abgelaufen. Bitte neu anmelden.".into());
+            }
+            _ => {}
+        }
+        let done = self.login_job.as_ref().and_then(|(_, slot)| slot.lock().unwrap().take());
+        if let Some(result) = done {
+            self.login_job = None;
+            match result {
+                Ok(l) => match cred::store(discord::CRED_TARGET, &l.token) {
+                    Ok(()) => {
+                        self.login = Some(l.token);
+                        self.login_name = Some(l.name);
+                        self.login_note = None;
+                        self.load_catalog();
+                    }
+                    Err(e) => self.login_note = Some(e),
+                },
+                Err(e) => self.login_note = Some(e),
+            }
+        }
         let finished = self.job.as_ref().and_then(|j| j.lock().unwrap().result.clone());
         if let Some(result) = finished {
             self.job = None;
@@ -1038,9 +1088,9 @@ impl AdapterApp {
 
     fn start_job(&mut self, channel: mods::Channel, trust: bool) {
         let job = Arc::new(Mutex::new(mods::Job::default()));
-        let (codes, game_dir, slot) = (self.codes.clone(), PathBuf::from(&self.game_dir), job.clone());
+        let (codes, game_dir, slot, login) = (self.codes.clone(), PathBuf::from(&self.game_dir), job.clone(), self.login.clone());
         let cache = adapter::beside_exe("hashcache.json");
-        std::thread::spawn(move || mods::run(mods::server(), codes, channel, game_dir, cache, trust, slot));
+        std::thread::spawn(move || mods::run(mods::server(), codes, channel, game_dir, cache, trust, login, slot));
         self.job = Some(job);
         self.job_result = None;
     }
@@ -1079,6 +1129,9 @@ impl AdapterApp {
             Some(Ok(())) => self.mod_version(ui, &channels),
         }
         self.add_code(ui);
+        ui.add_space(2.0);
+        ui.separator();
+        self.discord_login(ui);
     }
 
     fn mod_version(&mut self, ui: &mut Ui, channels: &[mods::Channel]) {
@@ -1210,6 +1263,57 @@ impl AdapterApp {
             // The newest channel wins, which is usually the one the code just opened.
             self.channel.clear();
             self.load_catalog();
+        }
+    }
+
+    fn discord_login(&mut self, ui: &mut Ui) {
+        if let Some((cancel, _)) = &self.login_job {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(RichText::new("Warte auf die Anmeldung im Browser").color(theme::DIM));
+                if ui.button("Abbrechen").clicked() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        } else if let Some(token) = self.login.clone() {
+            ui.horizontal(|ui| {
+                // The name arrives with the catalog; offline it may never come.
+                match &self.login_name {
+                    Some(name) => {
+                        ui.label(RichText::new("Mit Discord angemeldet als").color(theme::TEXT));
+                        ui.label(RichText::new(name).family(theme::semibold()).color(theme::STRONG));
+                    }
+                    None => {
+                        ui.label(RichText::new("Mit Discord angemeldet").color(theme::TEXT));
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(with_icon(icon::DISCONNECT, "Abmelden")).clicked() {
+                        cred::forget(discord::CRED_TARGET);
+                        self.login = None;
+                        self.login_name = None;
+                        std::thread::spawn(move || discord::logout(&mods::server(), &token));
+                        self.load_catalog();
+                    }
+                });
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(with_icon(icon::DISCORD, "Mit Discord anmelden")).clicked() {
+                    let (cancel, slot) = (Arc::new(AtomicBool::new(false)), LoginSlot::default());
+                    let (c, s, join) = (cancel.clone(), slot.clone(), self.join_guild);
+                    std::thread::spawn(move || *s.lock().unwrap() = Some(discord::login(&mods::server(), join, c, shell_open)));
+                    self.login_job = Some((cancel, slot));
+                    self.login_note = None;
+                }
+                if ui.checkbox(&mut self.join_guild, "Dem AUBLst-Discord beitreten").changed() {
+                    write_setting(REG_DISCORD_JOIN, if self.join_guild { "1" } else { "0" });
+                }
+            });
+            if let Some(note) = &self.login_note {
+                ui.add(egui::Label::new(RichText::new(note).color(theme::WARN_TEXT)).wrap());
+            }
         }
     }
 

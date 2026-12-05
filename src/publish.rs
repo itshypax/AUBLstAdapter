@@ -13,7 +13,7 @@ use eframe::egui::{self, RichText, vec2};
 use serde_json::{Value, json};
 
 use crate::mods::{self, Entry, HashCache, Origin};
-use crate::{REG_GAME_DIR, adapter, read_setting, theme, write_setting};
+use crate::{REG_GAME_DIR, adapter, cred, read_setting, theme, write_setting};
 
 /// Players' saves and the dispatch config with their own server_path stay theirs.
 const KEEP: &[&str] = &["Save/**", "4_LST/*.cfg"];
@@ -155,56 +155,6 @@ pub fn next_version<'a>(versions: impl Iterator<Item = &'a str>) -> Option<Strin
     Some(top.iter().map(u64::to_string).collect::<Vec<_>>().join("."))
 }
 
-// ------------------------------------------------------------------ operator key
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-/// The key lives in the Windows Credential Manager, not in the registry.
-pub fn load_key() -> Option<String> {
-    use windows_sys::Win32::Security::Credentials::{CREDENTIALW, CRED_TYPE_GENERIC, CredFree, CredReadW};
-    let target = wide(CRED_TARGET);
-    let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
-    // SAFETY: target is NUL-terminated; on success CredReadW hands out a buffer that
-    // stays valid until CredFree.
-    unsafe {
-        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) == 0 {
-            return None;
-        }
-        let c = &*cred;
-        let key = String::from_utf8(std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()).ok();
-        CredFree(cred as *const _);
-        key.filter(|k| !k.is_empty())
-    }
-}
-
-pub fn store_key(key: &str) -> Result<(), String> {
-    use windows_sys::Win32::Security::Credentials::{CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CredWriteW};
-    let (mut target, mut user) = (wide(CRED_TARGET), wide("AUBLst"));
-    let mut blob = key.as_bytes().to_vec();
-    let cred = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: target.as_mut_ptr(),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        UserName: user.as_mut_ptr(),
-        ..Default::default()
-    };
-    // SAFETY: every pointer in `cred` points into a buffer that lives until the call returns.
-    if unsafe { CredWriteW(&cred, 0) } == 0 {
-        return Err(format!("Schlüssel nicht gespeichert: {}", std::io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-pub fn forget_key() {
-    use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
-    // SAFETY: NUL-terminated target, nothing handed back.
-    unsafe { CredDeleteW(wide(CRED_TARGET).as_ptr(), CRED_TYPE_GENERIC, 0) };
-}
-
 // ------------------------------------------------------------------ upload
 
 #[derive(Default)]
@@ -334,7 +284,7 @@ impl PublishApp {
             channel: read_setting("PublishChannel", "Test"),
             version: String::new(),
             notes: String::new(),
-            key: load_key(),
+            key: cred::load(CRED_TARGET),
             key_input: String::new(),
             delta: Arc::default(),
             counting: Arc::default(),
@@ -508,7 +458,7 @@ impl PublishApp {
                 Some(_) => {
                     ui.label(RichText::new("In der Windows-Anmeldeinformationsverwaltung").color(theme::DIM));
                     if ui.add_enabled(!locked, egui::Button::new("Ändern")).clicked() {
-                        forget_key();
+                        cred::forget(CRED_TARGET);
                         self.key = None;
                         *self.versions.lock().unwrap() = None;
                     }
@@ -517,7 +467,7 @@ impl PublishApp {
                     ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("Betreiberschlüssel").desired_width(220.0));
                     if ui.add_enabled(!self.key_input.trim().is_empty(), egui::Button::new("Speichern")).clicked() {
                         let key = self.key_input.trim().to_string();
-                        match store_key(&key) {
+                        match cred::store(CRED_TARGET, &key) {
                             Ok(()) => {
                                 self.key = Some(key);
                                 self.load_versions();
