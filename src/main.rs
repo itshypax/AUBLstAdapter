@@ -1023,12 +1023,15 @@ impl AdapterApp {
         }
         // Taken once, so a verdict is not acted on every frame.
         let check = match self.catalog.lock().unwrap().as_mut() {
-            Some(Ok(c)) => std::mem::replace(&mut c.login, mods::LoginCheck::NotSent),
+            Some(Ok(c)) => {
+                let sent = c.sent_with.as_deref();
+                mods::current_verdict(std::mem::replace(&mut c.login, mods::LoginCheck::NotSent), sent, self.login.as_deref())
+            }
             _ => mods::LoginCheck::NotSent,
         };
         match check {
-            mods::LoginCheck::Valid(name) if self.login.is_some() => self.login_name = Some(name),
-            mods::LoginCheck::Rejected if self.login.is_some() => {
+            mods::LoginCheck::Valid(name) => self.login_name = Some(name),
+            mods::LoginCheck::Rejected => {
                 cred::forget(discord::CRED_TARGET);
                 self.login = None;
                 self.login_name = None;
@@ -1273,10 +1276,18 @@ impl AdapterApp {
                 }
             });
             ui.ctx().request_repaint_after(Duration::from_millis(200));
-        } else if let (Some(token), Some(name)) = (self.login.clone(), self.login_name.clone()) {
+        } else if let Some(token) = self.login.clone() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Mit Discord angemeldet als").color(theme::TEXT));
-                ui.label(RichText::new(name).family(theme::semibold()).color(theme::STRONG));
+                // The name arrives with the catalog; offline it may never come.
+                match &self.login_name {
+                    Some(name) => {
+                        ui.label(RichText::new("Mit Discord angemeldet als").color(theme::TEXT));
+                        ui.label(RichText::new(name).family(theme::semibold()).color(theme::STRONG));
+                    }
+                    None => {
+                        ui.label(RichText::new("Mit Discord angemeldet").color(theme::TEXT));
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(with_icon(icon::DISCONNECT, "Abmelden")).clicked() {
                         cred::forget(discord::CRED_TARGET);

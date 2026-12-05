@@ -593,6 +593,8 @@ pub struct Catalog {
     pub channels: Vec<Channel>,
     pub unknown_codes: Vec<String>,
     pub login: LoginCheck,
+    /// The token the request went out with, to drop a verdict that outlived a logout.
+    pub sent_with: Option<String>,
 }
 
 /// What the server made of the login token sent along with the catalog request.
@@ -640,7 +642,7 @@ pub fn parse_catalog(v: &Value) -> Catalog {
         Value::Null if v.get("login_name").is_some() => LoginCheck::Rejected,
         _ => LoginCheck::NotSent,
     };
-    Catalog { channels, unknown_codes, login }
+    Catalog { channels, unknown_codes, login, sent_with: None }
 }
 
 /// The login token rides in the body like the codes; without one the field stays out.
@@ -653,7 +655,14 @@ fn with_login(mut body: Value, login: Option<&str>) -> Value {
 
 pub fn fetch_catalog(server: &str, codes: &[String], login: Option<&str>) -> Result<Catalog, String> {
     let body = with_login(json!({ "codes": codes }), login);
-    post_json(&agent(Duration::from_secs(15)), &format!("{server}/mods/catalog"), None, &body).map(|v| parse_catalog(&v))
+    let mut catalog = post_json(&agent(Duration::from_secs(15)), &format!("{server}/mods/catalog"), None, &body).map(|v| parse_catalog(&v))?;
+    catalog.sent_with = login.map(str::to_string);
+    Ok(catalog)
+}
+
+/// A verdict only counts for the token it was asked about.
+pub fn current_verdict(check: LoginCheck, sent_with: Option<&str>, current: Option<&str>) -> LoginCheck {
+    if sent_with == current { check } else { LoginCheck::NotSent }
 }
 
 /// Progress of an install or repair, read by the Submod tab.
@@ -739,6 +748,14 @@ mod tests {
         assert_eq!(parse_catalog(&serde_json::json!({ "mods": [], "login_name": "Hypax" })).login, LoginCheck::Valid("Hypax".into()));
         assert_eq!(parse_catalog(&serde_json::json!({ "mods": [], "login_name": null })).login, LoginCheck::Rejected);
         assert_eq!(parse_catalog(&serde_json::json!({ "mods": [] })).login, LoginCheck::NotSent);
+    }
+
+    #[test]
+    fn a_verdict_for_an_old_token_is_dropped() {
+        use super::{LoginCheck, current_verdict};
+        assert_eq!(current_verdict(LoginCheck::Rejected, Some("A"), Some("B")), LoginCheck::NotSent);
+        assert_eq!(current_verdict(LoginCheck::Rejected, Some("A"), None), LoginCheck::NotSent);
+        assert_eq!(current_verdict(LoginCheck::Rejected, Some("A"), Some("A")), LoginCheck::Rejected);
     }
 
     use super::*;
