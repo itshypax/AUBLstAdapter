@@ -81,7 +81,7 @@ pub fn wait_for_code(listener: &TcpListener, hub_state: &str, deadline: Instant,
         match parse_callback(&line, hub_state) {
             None => reply(conn, "404 Not Found", &page("Nicht gefunden.")),
             Some(Ok(code)) => {
-                reply(conn, "200 OK", &page("Angemeldet. Du kannst dieses Fenster schließen und zum Hub zurückkehren."));
+                reply(conn, "200 OK", &page("Du kannst dieses Fenster schließen und zum Hub zurückkehren."));
                 return Ok(code);
             }
             Some(Err(text)) => {
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(got, Ok(code));
         let replies = browser.join().unwrap();
         assert!(replies[0].starts_with("HTTP/1.1 404"), "{}", replies[0]);
-        assert!(replies[1].starts_with("HTTP/1.1 200") && replies[1].contains("Angemeldet."), "{}", replies[1]);
+        assert!(replies[1].starts_with("HTTP/1.1 200") && replies[1].contains("Du kannst dieses Fenster schließen und zum Hub zurückkehren."), "{}", replies[1]);
 
         let cancel = AtomicBool::new(true);
         let started = Instant::now();
