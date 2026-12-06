@@ -1462,6 +1462,8 @@ impl AdapterApp {
                     let button = egui::Button::new(label).fill(theme::PRIMARY).min_size(BIG_BUTTON);
                     let hover = "Für einen Code braucht es Spielordner und Config.";
                     if ui.add_enabled(self.ready(), button).on_disabled_hover_text(hover).clicked() {
+                        // the .cfg may have changed since the hub started; poll_wrong_mod skips this to keep its server
+                        self.reload_config();
                         self.request_token();
                     }
                 }
