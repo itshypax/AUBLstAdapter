@@ -316,7 +316,12 @@ fn reply(url: &str, res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) 
         HttpError { rejected: true, message }
     };
     if !status.is_success() {
-        return Err(rejected(format!("HTTP {}", status.as_u16())));
+        // Adapter API v2 says whether the same data goes through later (database down),
+        // which makes it like connection trouble.
+        let retry = serde_json::from_str::<Value>(&body).is_ok_and(|v| v["error"]["retry"] == true);
+        let mut e = rejected(format!("HTTP {}", status.as_u16()));
+        e.rejected = !retry;
+        return Err(e);
     }
     serde_json::from_str(&body).map_err(|e| rejected(e.to_string()))
 }
@@ -327,12 +332,17 @@ fn post(http: &ureq::Agent, url: &str, body: &Value) -> Result<Value, HttpError>
 
 /// Where requests go. AUBLst from adapter API v1 on takes fixed paths with the session
 /// code in a header, so it lands in no access log; other servers only know
-/// `api.php?action=…` with the code in the body or URL.
+/// `api.php?action=…` with the code in the body or URL. With v2 one tick a second
+/// replaces sync, command polling, ack and log upload, see `tick`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Api {
+    V2(String),
     V1(String),
     Legacy(String),
 }
+
+/// The mods AUBLst serves through adapter API v2; every other mod stays on v1.
+const V2_MODS: [&str; 1] = ["AUBPlus"];
 
 /// api.php actions and their v1 paths, as in AUBLst's backend/adapter-api.yaml.
 const ROUTES: [(&str, &str); 5] = [
@@ -343,23 +353,39 @@ const ROUTES: [(&str, &str); 5] = [
     ("adapter_log", "/session/log"),
 ];
 
+/// The v2 paths. A sync goes out as a tick, see `Api::sync`.
+const ROUTES_V2: [(&str, &str); 2] = [("session_create", "/sessions"), ("tick", "/session/tick")];
+
 impl Api {
     /// Asks once per session. A server that can't tell stays on api.php, which every
     /// version understands.
-    pub fn detect(http: &ureq::Agent, api_php: &str) -> Api {
+    pub fn detect(http: &ureq::Agent, api_php: &str, mod_id: &str) -> Api {
         let url = format!("{api_php}?action=capabilities");
-        let v1 = reply(&url, http.get(&url).call()).is_ok_and(|c| c["adapter_api"].as_u64().is_some_and(|v| v >= 1));
+        let level = reply(&url, http.get(&url).call()).ok().and_then(|c| c["adapter_api"].as_u64()).unwrap_or(0);
         match api_php.strip_suffix("api.php") {
-            Some(base) if v1 => Api::V1(format!("{base}adapter.php/v1")),
+            Some(base) if level >= 2 && V2_MODS.contains(&mod_id) => Api::V2(format!("{base}adapter.php/v2")),
+            Some(base) if level >= 1 => Api::V1(format!("{base}adapter.php/v1")),
             _ => Api::Legacy(api_php.to_string()),
+        }
+    }
+
+    /// Sends game data. v2 has no sync route, the data rides in a tick.
+    pub fn sync(&self, http: &ureq::Agent, token: &str, data: &Value) -> Result<Value, HttpError> {
+        match self {
+            Api::V2(_) => {
+                let body = json!({ "schema": 2, "mod_id": data["mod_id"], "sync": data });
+                self.call(http, "tick", token, Some(&body))
+            }
+            _ => self.call(http, "sync", token, Some(data)),
         }
     }
 
     /// A GET without `body`. An empty token sends none, as for `session_create`.
     pub fn call(&self, http: &ureq::Agent, action: &str, token: &str, body: Option<&Value>) -> Result<Value, HttpError> {
         match self {
-            Api::V1(base) => {
-                let path = ROUTES.iter().find(|(a, _)| *a == action).map(|(_, p)| p).expect("every action has a route");
+            Api::V1(base) | Api::V2(base) => {
+                let routes: &[(&str, &str)] = if matches!(self, Api::V2(_)) { &ROUTES_V2 } else { &ROUTES };
+                let path = routes.iter().find(|(a, _)| *a == action).map(|(_, p)| p).expect("every action has a route");
                 let url = format!("{base}{path}");
                 let auth = (!token.is_empty()).then(|| format!("Bearer {token}"));
                 match body {
@@ -753,6 +779,7 @@ pub fn run_log_monitor(s: Session) {
     let mut was_running = game_running();
     // Only the first sync after a start or a failure goes into the window's log.
     let mut sending = false;
+    let mut ticker = Ticker { unacked: Vec::new(), next: Instant::now() };
     while !s.stopped() {
         let mut running = game_running();
         // The shrinking log misses a restart when the new game writes past the old
@@ -775,55 +802,137 @@ pub fn run_log_monitor(s: Session) {
             Ok((lines, restarted)) => take_lines(&s, &mut batch, &lines, restarted, &mut awaiting_handshake),
             Err(e) => s.fail(format!("Logdatei {}: {e}", log.display())),
         }
-        if batch.has_data() {
+        if matches!(s.api, Api::V2(_)) {
+            tick(&s, &mut batch, &mut ticker, &mut sending);
+        } else if batch.has_data() {
             let payload = batch.payload(&s.mod_id);
-            let rejection = match s.api.call(&s.http, "sync", &s.token, Some(&payload)) {
-                // Only drop what the server confirmed; anything else goes out again next round.
-                Ok(res) if res["ok"] == true => {
-                    if !sending {
-                        s.note(Level::Good, format!("Gesendet: {}", batch.summary()));
-                    }
-                    sending = true;
-                    s.update(|sh| {
-                        sh.last_sent = Some(now());
-                        sh.server_down_since = None;
-                        sh.rejecting = false;
-                    });
-                    batch = Batch::default();
-                    None
-                }
-                Ok(res) => Some(res.to_string()),
-                Err(e) if e.rejected => Some(e.message),
-                // Network trouble is no verdict on the data; keep retrying.
-                Err(e) => {
-                    sending = false;
-                    s.update(|sh| {
-                        sh.server_down_since.get_or_insert_with(now);
-                    });
-                    s.fail(format!("Server antwortet nicht, neuer Versuch: {e}"));
-                    None
-                }
-            };
-            if let Some(answer) = rejection {
-                sending = false;
-                s.update(|sh| {
-                    sh.rejecting = true;
-                    sh.server_down_since = None;
-                });
-                if batch.rejected() {
-                    let mut dropped = payload.to_string();
-                    dropped.truncate(dropped.floor_char_boundary(4000));
-                    // The data holds player names and raw game reports, so it stays on this machine.
-                    let text = format!("Sync {MAX_REJECTIONS}-mal abgelehnt, Daten verworfen. Antwort: {answer}");
-                    log_error(&format!("{text}. Daten: {dropped}"));
-                    s.note(Level::Bad, format!("{text}. Die Daten stehen im error.log."));
-                    batch = Batch::default();
-                } else {
-                    s.fail(format!("Sync abgelehnt: {answer}"));
-                }
-            }
+            let res = s.api.sync(&s.http, &s.token, &payload);
+            settle(&s, &mut batch, &mut sending, &payload, res);
         }
         s.pause(Duration::from_secs(1));
+    }
+}
+
+/// Takes the server's answer to a batch. Only what the server confirmed is dropped;
+/// anything else goes out again next round.
+fn settle(s: &Session, batch: &mut Batch, sending: &mut bool, payload: &Value, res: Result<Value, HttpError>) {
+    let rejection = match res {
+        Ok(res) if res["ok"] == true => {
+            if !*sending {
+                s.note(Level::Good, format!("Gesendet: {}", batch.summary()));
+            }
+            *sending = true;
+            s.update(|sh| {
+                sh.last_sent = Some(now());
+                sh.server_down_since = None;
+                sh.rejecting = false;
+            });
+            *batch = Batch::default();
+            None
+        }
+        Ok(res) => Some(res.to_string()),
+        Err(e) if e.rejected => Some(e.message),
+        // Network trouble is no verdict on the data; keep retrying.
+        Err(e) => {
+            *sending = false;
+            s.update(|sh| {
+                sh.server_down_since.get_or_insert_with(now);
+            });
+            s.fail(format!("Server antwortet nicht, neuer Versuch: {e}"));
+            None
+        }
+    };
+    if let Some(answer) = rejection {
+        *sending = false;
+        s.update(|sh| {
+            sh.rejecting = true;
+            sh.server_down_since = None;
+        });
+        if batch.rejected() {
+            let mut dropped = payload.to_string();
+            dropped.truncate(dropped.floor_char_boundary(4000));
+            // The data holds player names and raw game reports, so it stays on this machine.
+            let text = format!("Sync {MAX_REJECTIONS}-mal abgelehnt, Daten verworfen. Antwort: {answer}");
+            log_error(&format!("{text}. Daten: {dropped}"));
+            s.note(Level::Bad, format!("{text}. Die Daten stehen im error.log."));
+            *batch = Batch::default();
+        } else {
+            s.fail(format!("Sync abgelehnt: {answer}"));
+        }
+    }
+}
+
+/// What the v2 tick keeps between rounds: command ids in the sync file the server
+/// hasn't confirmed yet, and when to ask again without news.
+struct Ticker {
+    unacked: Vec<String>,
+    next: Instant,
+}
+
+/// The status must reach AUBLst well within its 15 s, or it holds game commands back.
+const TICK_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// One v2 request carries what v1 sends in up to four: the batch, the acks for commands
+/// already in the sync file, the adapter status and the window log. The answer brings
+/// the new commands; the server applies the acks first, so confirmed ones don't come again.
+fn tick(s: &Session, batch: &mut Batch, t: &mut Ticker, sending: &mut bool) {
+    let has_data = batch.has_data();
+    if !has_data && t.unacked.is_empty() && Instant::now() < t.next {
+        return;
+    }
+    let (log, status) = {
+        let mut sh = s.shared.lock().unwrap();
+        let n = sh.outbox.len().min(OUTBOX_BATCH);
+        (sh.outbox.drain(..n).collect::<Vec<Value>>(), adapter_status(&sh, game_running()))
+    };
+    let payload = batch.payload(&s.mod_id);
+    let body = json!({
+        "schema": 2,
+        "mod_id": s.mod_id,
+        "sync": if has_data { payload.clone() } else { json!({}) },
+        "ack": t.unacked,
+        "status": status,
+        "log": log,
+        "want_commands": s.round_active(),
+    });
+    let res = s.api.call(&s.http, "tick", &s.token, Some(&body));
+    let keep_log = match &res {
+        Ok(_) => false,
+        Err(e) => !e.rejected || has_data, // a rejected batch is the likely cause, the log tells why
+    };
+    if keep_log {
+        s.update(|sh| {
+            for entry in log.into_iter().rev() {
+                sh.outbox.push_front(entry);
+            }
+            sh.outbox.truncate(OUTBOX_LIMIT);
+        });
+    }
+    t.next = Instant::now() + TICK_MAX_WAIT;
+    match &res {
+        Ok(answer) => {
+            t.unacked.clear();
+            t.next = Instant::now() + next_poll(answer).min(TICK_MAX_WAIT);
+            if !has_data {
+                s.update(|sh| sh.server_down_since = None);
+            }
+            if let Err(e) = take_commands(s, answer, &mut t.unacked) {
+                s.fail(e);
+            }
+            s.update(|sh| sh.unacked = t.unacked.len());
+        }
+        Err(e) if !has_data => {
+            if !e.rejected {
+                s.update(|sh| {
+                    sh.server_down_since.get_or_insert_with(now);
+                });
+            }
+            s.fail(format!("Takt: {e}"));
+        }
+        Err(_) => {}
+    }
+    if has_data {
+        settle(s, batch, sending, &payload, res);
     }
 }
 
@@ -1008,6 +1117,24 @@ fn poll_commands(s: &Session, unacked: &mut Vec<String>) -> Result<Duration, Str
         }
     };
     let wait = next_poll(&res);
+    if !take_commands(s, &res, unacked)? {
+        return Ok(wait);
+    }
+    if unacked.is_empty() {
+        return Ok(wait);
+    }
+    let acked = s.api.call(&s.http, "commands_ack", &s.token, Some(&json!({ "command_ids": unacked })));
+    if acked.is_ok() {
+        unacked.clear();
+    }
+    s.update(|sh| sh.unacked = unacked.len());
+    acked.map_err(|e| format!("Server hat {} Befehle nicht bestätigt: {e}", unacked.len()))?;
+    Ok(wait)
+}
+
+/// Writes the commands of a server answer into the sync file and adds their ids to
+/// `unacked`. Ok(false) means the round ended before they were written.
+fn take_commands(s: &Session, res: &Value, unacked: &mut Vec<String>) -> Result<bool, String> {
     let mut lines = Vec::new();
     let mut ids = Vec::new();
     let mut notes = Vec::new();
@@ -1032,7 +1159,7 @@ fn poll_commands(s: &Session, unacked: &mut Vec<String>) -> Result<Duration, Str
     // may have ended while the request ran, so `deliver` checks once more under the lock.
     if !lines.is_empty() {
         if !s.deliver(&lines).map_err(|e| format!("Sync-Datei: {e}"))? {
-            return Ok(wait);
+            return Ok(false);
         }
         for note in notes {
             s.note(Level::Info, format!("Ans Spiel: {note}"));
@@ -1040,16 +1167,7 @@ fn poll_commands(s: &Session, unacked: &mut Vec<String>) -> Result<Duration, Str
         s.update(|sh| sh.delivered += lines.len());
         unacked.extend(ids);
     }
-    if unacked.is_empty() {
-        return Ok(wait);
-    }
-    let acked = s.api.call(&s.http, "commands_ack", &s.token, Some(&json!({ "command_ids": unacked })));
-    if acked.is_ok() {
-        unacked.clear();
-    }
-    s.update(|sh| sh.unacked = unacked.len());
-    acked.map_err(|e| format!("Server hat {} Befehle nicht bestätigt: {e}", unacked.len()))?;
-    Ok(wait)
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1365,12 +1483,12 @@ mod tests {
             ("200 OK", r#"{"ok":true,"session_token":"ab12"}"#),
             ("200 OK", r#"{"api_version":1}"#),
         ]);
-        let api = Api::detect(&agent(), &url);
+        let api = Api::detect(&agent(), &url, "AUBMP");
         assert_eq!(api, Api::V1(url.replace("api.php", "adapter.php/v1")));
         api.call(&agent(), "commands_pending", "tok", None).unwrap();
         api.call(&agent(), "commands_ack", "tok", Some(&json!({ "command_ids": ["7"] }))).unwrap();
         api.call(&agent(), "session_create", "", Some(&json!({ "mod_id": "AUBMP" }))).unwrap();
-        assert_eq!(Api::detect(&agent(), &url), Api::Legacy(url.clone()));
+        assert_eq!(Api::detect(&agent(), &url, "AUBMP"), Api::Legacy(url.clone()));
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("GET /api.php?action=capabilities "));
         assert!(requests[1].starts_with("GET /adapter.php/v1/session/commands "));
@@ -1384,7 +1502,90 @@ mod tests {
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let unreachable = format!("http://{closed}/api.php");
-        assert_eq!(Api::detect(&agent(), &unreachable), Api::Legacy(unreachable.clone()));
+        assert_eq!(Api::detect(&agent(), &unreachable, "AUBMP"), Api::Legacy(unreachable.clone()));
+    }
+
+    #[test]
+    fn api_v2_is_only_for_aubplus() {
+        let (url, server) = serve(vec![
+            ("200 OK", r#"{"api_version":1,"adapter_api":2}"#),
+            ("200 OK", r#"{"api_version":1,"adapter_api":2}"#),
+            ("200 OK", r#"{"ok":true,"session_token":"ab12"}"#),
+            ("200 OK", r#"{"ok":true}"#),
+        ]);
+        let api = Api::detect(&agent(), &url, "AUBPlus");
+        assert_eq!(api, Api::V2(url.replace("api.php", "adapter.php/v2")));
+        assert_eq!(Api::detect(&agent(), &url, "AUBMP"), Api::V1(url.replace("api.php", "adapter.php/v1")));
+        api.call(&agent(), "session_create", "", Some(&json!({ "mod_id": "AUBPlus" }))).unwrap();
+        api.sync(&agent(), "tok", &json!({ "mod_id": "AUBPlus", "vehicles": [] })).unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("POST /adapter.php/v2/sessions "));
+        assert!(requests[3].starts_with("POST /adapter.php/v2/session/tick "));
+        let body: Value = serde_json::from_str(requests[3].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({ "schema": 2, "mod_id": "AUBPlus", "sync": { "mod_id": "AUBPlus", "vehicles": [] } }));
+    }
+
+    #[test]
+    fn an_error_the_server_marks_for_retry_is_no_rejection() {
+        let (url, server) = serve(vec![
+            ("503 Service Unavailable", r#"{"error":{"code":"unavailable","message":"Datenbank","retry":true}}"#),
+            ("422 Unprocessable Entity", r#"{"error":{"code":"invalid_payload","message":"x","retry":false}}"#),
+        ]);
+        let e = post(&agent(), &url, &json!({})).unwrap_err();
+        assert!(!e.rejected && e.message.contains("Datenbank"), "{e}");
+        assert!(post(&agent(), &url, &json!({})).unwrap_err().rejected);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn the_v2_tick_carries_data_acks_status_and_log() {
+        let (url, server) = serve(vec![
+            ("200 OK", r#"{"ok":true,"commands":[{"id":7,"type":"unassign","payload":"{\"game_vehicle_id\":2}"}],"poll_ms":1000}"#),
+            ("503 Service Unavailable", r#"{"error":{"code":"unavailable","message":"Datenbank","retry":true}}"#),
+            ("200 OK", r#"{"ok":true,"commands":[],"poll_ms":5000}"#),
+        ]);
+        let sync_file = temp("tick.txt");
+        let mut s = session(&sync_file, &url);
+        s.api = Api::V2(url.replace("api.php", "adapter.php/v2"));
+        s.mod_id = "AUBPlus".into();
+        s.handshake("1|x").unwrap();
+        s.note(Level::Info, "Hub gestartet");
+        let mut batch = Batch::default();
+        batch.process_line(&format!(r#"{MARKER}v{{"game_vehicle_id":"1","status":2}}"#));
+        let mut t = Ticker { unacked: Vec::new(), next: Instant::now() };
+        let mut sending = false;
+
+        tick(&s, &mut batch, &mut t, &mut sending);
+        assert!(!batch.has_data(), "the server took the batch");
+        assert_eq!(t.unacked, ["7"]);
+        assert!(!s.shared.lock().unwrap().outbox.iter().any(|e| e["text"] == "Hub gestartet"), "the log went out");
+        tick(&s, &mut batch, &mut t, &mut sending);
+        assert_eq!(t.unacked, ["7"], "a database outage keeps the ack");
+        assert!(s.shared.lock().unwrap().server_down_since.is_some());
+        tick(&s, &mut batch, &mut t, &mut sending);
+        assert!(t.unacked.is_empty());
+        assert!(t.next > Instant::now() + Duration::from_secs(4), "an idle server is asked less often");
+        tick(&s, &mut batch, &mut t, &mut sending); // nothing due, no request
+
+        assert_eq!(std::fs::read_to_string(&sync_file).unwrap(), "42|1|x\r\n204|2|\r\n+\r\n");
+        let requests = server.join().unwrap();
+        let bodies: Vec<Value> =
+            requests.iter().map(|r| serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
+        for r in &requests {
+            assert!(r.starts_with("POST /adapter.php/v2/session/tick "), "{r}");
+            assert!(r.to_ascii_lowercase().contains("\r\nauthorization: bearer tok\r\n"), "{r}");
+        }
+        assert_eq!(bodies[0]["schema"], 2);
+        assert_eq!(bodies[0]["mod_id"], "AUBPlus");
+        assert_eq!(bodies[0]["sync"]["vehicles"], json!([{ "game_vehicle_id": "1", "status": 2 }]));
+        assert_eq!(bodies[0]["ack"], json!([]));
+        assert_eq!(bodies[0]["want_commands"], true);
+        assert_eq!(bodies[0]["status"]["game_command"], 1);
+        assert_eq!(bodies[0]["log"][0]["text"], "Hub gestartet");
+        assert_eq!(bodies[1]["sync"], json!({}));
+        assert_eq!(bodies[1]["ack"], json!(["7"]));
+        assert_eq!(bodies[2]["ack"], json!(["7"]));
+        assert!(bodies[2]["log"].as_array().unwrap().iter().any(|e| e["text"].as_str().unwrap().starts_with("Takt: ")));
     }
 
     #[test]
