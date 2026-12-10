@@ -542,10 +542,10 @@ pub fn agent(timeout: Duration) -> ureq::Agent {
 }
 
 /// POST with JSON, the server's error text on a 4xx or 5xx.
-pub fn post_json(http: &ureq::Agent, url: &str, operator_key: Option<&str>, body: &Value) -> Result<Value, String> {
+pub fn post_json(http: &ureq::Agent, url: &str, auth: Option<(&str, &str)>, body: &Value) -> Result<Value, String> {
     let mut req = http.post(url).header("User-Agent", "AUBLstHub");
-    if let Some(key) = operator_key {
-        req = req.header("X-Operator-Key", key);
+    if let Some((name, value)) = auth {
+        req = req.header(name, value);
     }
     let mut res = req.send_json(body).map_err(|e| format!("{url}: {e}"))?;
     let status = res.status().as_u16();
