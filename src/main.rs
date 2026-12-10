@@ -414,7 +414,7 @@ impl AdapterApp {
         if !self.pin.is_empty() {
             body["pin"] = Value::String(self.pin.clone());
         }
-        let api = Api::detect(&self.http, &config.api);
+        let api = Api::detect(&self.http, &config.api, &plain(&config.mod_id));
         match api.call(&self.http, "session_create", "", Some(&body)) {
             Ok(res) => match res["session_token"].as_str() {
                 Some(token) => {
@@ -449,7 +449,7 @@ impl AdapterApp {
         if let Some(initial) = config.raw.get("initial_data").filter(|v| v.is_object()) {
             let mut initial = initial.clone();
             initial["mod_id"] = config.mod_id.clone();
-            if let Err(e) = session.api.call(&self.http, "sync", &self.token, Some(&initial)) {
+            if let Err(e) = session.api.sync(&self.http, &self.token, &initial) {
                 self.fail(format!("Startdaten senden fehlgeschlagen: {e}"));
             }
         }
@@ -468,10 +468,13 @@ impl AdapterApp {
 
         let log_session = session.clone();
         std::thread::spawn(move || adapter::run_log_monitor(log_session));
-        let command_session = session.clone();
-        std::thread::spawn(move || adapter::run_command_poller(command_session));
-        let log_upload_session = session.clone();
-        std::thread::spawn(move || adapter::run_log_uploader(log_upload_session));
+        // With v2 the log monitor's tick fetches commands and sends the log as well.
+        if !matches!(session.api, Api::V2(_)) {
+            let command_session = session.clone();
+            std::thread::spawn(move || adapter::run_command_poller(command_session));
+            let log_upload_session = session.clone();
+            std::thread::spawn(move || adapter::run_log_uploader(log_upload_session));
+        }
         self.session = Some(session);
     }
 
@@ -1486,7 +1489,7 @@ impl AdapterApp {
         let code = match &self.session {
             // AUBLst lowercases every code it reads, so capitals are safe there and can't
             // be misread; other servers may compare as is.
-            Some(s) if matches!(s.api, Api::V1(_)) => self.token.to_uppercase(),
+            Some(s) if !matches!(s.api, Api::Legacy(_)) => self.token.to_uppercase(),
             _ => self.token.clone(),
         };
         if !connected || code.chars().count() <= 8 {
