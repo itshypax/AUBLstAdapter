@@ -138,10 +138,20 @@ fn ship_release_info(d: &mut Delta, mod_dir: &Path, copy: &Path, cache: &mut Has
     let Some(f) = d.files.iter_mut().find(|f| f.path.eq_ignore_ascii_case("e4mod.info")) else { return Ok(()) };
     let Some(bytes) = release_info(&fs::read(mod_dir.join(&f.path))?) else { return Ok(()) };
     fs::write(copy, &bytes)?;
-    (f.size, f.sha256, f.origin) = (bytes.len() as u64, cache.hash(copy, false)?, Origin::Mod);
-    d.upload.retain(|u| !u.0.eq_ignore_ascii_case(&f.path));
-    d.upload.push((f.path.clone(), f.size, f.sha256.clone()));
-    d.sources.insert(f.path.clone(), copy.to_path_buf());
+    let old = std::mem::replace(&mut f.sha256, cache.hash(copy, false)?);
+    (f.size, f.origin) = (bytes.len() as u64, Origin::Mod);
+    let (path, size, sha) = (f.path.clone(), f.size, f.sha256.clone());
+    // The upload list holds one path per hash: another file with the old bytes takes the entry over.
+    let twin = d.files.iter().find(|o| o.sha256 == old && o.origin == Origin::Mod).map(|o| o.path.clone());
+    if let Some(entry) = d.upload.iter_mut().find(|u| u.0.eq_ignore_ascii_case(&path)) {
+        match twin {
+            Some(other) => entry.0 = other,
+            None => entry.0.clear(),
+        }
+    }
+    d.upload.retain(|u| !u.0.is_empty());
+    d.upload.push((path.clone(), size, sha));
+    d.sources.insert(path, copy.to_path_buf());
     Ok(())
 }
 
@@ -174,7 +184,7 @@ fn foreign_configs(mod_dir: &Path, host: &str) -> (usize, Vec<String>) {
         })
         .collect();
     configs.sort();
-    let foreign = configs.iter().filter(|(_, server)| host_of(server) != host).map(|(name, _)| name.clone()).collect();
+    let foreign = configs.iter().filter(|(_, server)| !host_of(server).eq_ignore_ascii_case(host)).map(|(name, _)| name.clone()).collect();
     (configs.len(), foreign)
 }
 
@@ -185,7 +195,10 @@ fn host_of(url: &str) -> &str {
 
 /// The Zentrale's Downloads tab on the server the hub publishes to.
 fn zentrale_url(server: &str) -> String {
-    let root = server.split_once("/backend/").map_or_else(|| format!("https://{}", host_of(server)), |(root, _)| root.to_string());
+    let root = server.split_once("/backend/").map_or_else(
+        || server.split_once("://").map_or_else(|| server.to_string(), |(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or_default())),
+        |(root, _)| root.to_string(),
+    );
     format!("{root}/admin/#downloads")
 }
 
@@ -232,6 +245,18 @@ pub fn published(releases: &Value) -> Vec<Published> {
         .collect();
     list.sort_by(|a, b| b.at.cmp(&a.at));
     list
+}
+
+/// Every version of the mod on the server, drafts and withdrawn ones too, as (version, status).
+fn mod_versions(releases: &Value, mod_id: &str) -> Vec<(String, String)> {
+    releases["channels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["mod_id"] == mod_id)
+        .flat_map(|c| c["versions"].as_array().into_iter().flatten())
+        .map(|v| (v["version"].as_str().unwrap_or_default().to_string(), v["status"].as_str().unwrap_or_default().to_string()))
+        .collect()
 }
 
 /// The mod's channels on the server, public ones first, as (name, public).
@@ -392,6 +417,8 @@ struct Checks {
     /// (in e4mod.info, for players)
     name: Option<(String, String)>,
     dev_flag: bool,
+    /// The base folder exists and holds files; an empty base would upload the whole mod.
+    base_ok: bool,
 }
 
 struct PublishApp {
@@ -416,7 +443,7 @@ struct PublishApp {
     login_note: Option<String>,
     key: Option<String>,
     key_input: String,
-    /// The author picked the key over Discord, or Discord said no.
+    /// The author picked the key over Discord.
     use_key: bool,
     delta: Slot<Delta>,
     counting: Arc<Mutex<(usize, usize)>>,
@@ -533,20 +560,25 @@ impl PublishApp {
     fn refresh(&mut self) {
         let mod_dir = self.mods_dir().join(&self.folder);
         let (configs, foreign_configs) = foreign_configs(&mod_dir, host_of(&mods::server()));
-        self.checks = Checks { game_running: adapter::game_running(), configs, foreign_configs, name: release_name(&mod_dir), dev_flag: dev_flag_on(&mod_dir) };
+        let base_ok = fs::read_dir(self.mods_dir().join(&self.base_folder)).is_ok_and(|mut d| d.next().is_some());
+        self.checks = Checks { game_running: adapter::game_running(), configs, foreign_configs, name: release_name(&mod_dir), dev_flag: dev_flag_on(&mod_dir), base_ok };
         self.dev_flag_ok = false;
+        *self.delta.lock().unwrap() = None;
         if self.folder != self.base_folder {
             self.compute();
         }
     }
 
     fn compute(&mut self) {
-        *self.delta.lock().unwrap() = None;
+        // Fresh slots: a run for the folder picked before writes into one nobody reads any more.
+        (self.delta, self.counting) = (Arc::default(), Arc::default());
         let (mod_dir, base_dir) = (self.mods_dir().join(&self.folder), self.mods_dir().join(&self.base_folder));
         let (slot, counting) = (self.delta.clone(), self.counting.clone());
         std::thread::spawn(move || {
             let mut cache = HashCache::load(adapter::beside_exe("hashcache.json"));
-            let copy = std::env::temp_dir().join("AUBLst Publish e4mod.info");
+            static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let copy = std::env::temp_dir().join(format!("AUBLst Publish {} {run} e4mod.info", std::process::id()));
             let result = delta(&mod_dir, &base_dir, &mut cache, &|i, n| *counting.lock().unwrap() = (i, n))
                 .and_then(|mut d| ship_release_info(&mut d, &mod_dir, &copy, &mut cache).map(|()| d))
                 .map_err(|e| e.to_string());
@@ -659,6 +691,7 @@ impl PublishApp {
                     if ui.add_enabled(!self.busy, egui::Button::new("Schlüssel vergessen")).clicked() {
                         cred::forget(CRED_TARGET);
                         self.key = None;
+                        self.use_key = false;
                         self.load_server();
                     }
                 });
@@ -790,8 +823,14 @@ impl PublishApp {
             }
         }
         if let Some((file, release)) = &c.name {
-            let detail = (file != release).then(|| format!("In e4mod.info steht „{file}“. Das WIP nimmt der Hub beim Hochladen heraus."));
-            check(ui, true, format!("Name im Spiel wird „{release}“"), detail);
+            if release.to_lowercase().contains("wip") {
+                check(ui, false, format!("Name im Spiel enthält noch WIP: „{release}“"), Some("Der Hub nimmt nur ein freistehendes WIP heraus, bitte e4mod.info anpassen.".into()));
+            } else {
+                let detail = (file != release).then(|| format!("In e4mod.info steht „{file}“. Das WIP nimmt der Hub beim Hochladen heraus."));
+                check(ui, true, format!("Name im Spiel wird „{release}“"), detail);
+            }
+        } else {
+            check(ui, false, format!("In {} fehlt e4mod.info oder sie lässt sich nicht lesen.", self.folder), None);
         }
         if c.dev_flag {
             check(ui, self.dev_flag_ok, "Entwickler-Schalter ist an: ORGL_DEV = true".into(), Some(DEV_FLAG_FILE.into()));
@@ -802,6 +841,8 @@ impl PublishApp {
         }
         if self.folder == self.base_folder {
             check(ui, false, "Mod-Ordner und Basis sind derselbe Ordner.".into(), None);
+        } else if !c.base_ok {
+            check(ui, false, format!("Die Basis {} fehlt oder ist leer.", self.base_folder), None);
         }
 
         let computing = Arc::strong_count(&self.delta) > 1;
@@ -817,7 +858,11 @@ impl PublishApp {
             _ => {}
         }
         let has_delta = matches!(self.delta.lock().unwrap().as_ref(), Some(Ok(_)));
+        let named = self.checks.name.as_ref().is_some_and(|(_, release)| !release.to_lowercase().contains("wip"));
         let checks_ok = !self.checks.game_running
+            && named
+            && self.checks.base_ok
+            && self.folder != self.base_folder
             && self.checks.foreign_configs.is_empty()
             && (!self.checks.dev_flag || self.dev_flag_ok)
             && self.target_ok()
@@ -842,15 +887,20 @@ impl PublishApp {
         let releases = self.releases();
         let mod_id = self.mod_id.trim().to_string();
         let mine: Vec<Published> = published(&releases).into_iter().filter(|p| p.mod_id == mod_id).collect();
+        let all = mod_versions(&releases, &mod_id);
         if !self.suggested {
             self.suggested = true;
             if self.version.trim().is_empty() {
-                self.version = next_version(mine.iter().map(|p| p.version.as_str())).unwrap_or_default();
+                // Drafts and withdrawn versions count: the server takes a number once.
+                self.version = next_version(all.iter().map(|(v, _)| v.as_str())).unwrap_or_default();
             }
         }
+        let taken = all.iter().filter(|(v, _)| v == self.version.trim()).map(|(_, s)| s.as_str()).collect::<Vec<_>>();
+        let blocked = taken.iter().any(|s| *s != "draft");
         let channels = server_channels(&releases, &mod_id);
         if !channels.is_empty() && !channels.iter().any(|(name, _)| *name == self.channel) {
-            self.channel = channels[0].0.clone();
+            // A private channel when the saved one is gone, so a mix-up doesn't go out to everyone.
+            self.channel = channels.iter().find(|(_, public)| !public).unwrap_or(&channels[0]).0.clone();
         }
         ui.label(RichText::new(format!("{} {}", self.mod_name(), self.version.trim())).size(17.0).color(theme::STRONG));
         if let Some(Ok(d)) = self.delta.lock().unwrap().as_ref() {
@@ -884,6 +934,12 @@ impl PublishApp {
                     text += &format!(" In e4mod.info steht V{v}.");
                 }
                 ui.add(egui::Label::new(RichText::new(text).size(11.5).color(theme::DIM)).wrap());
+                if blocked {
+                    ui.label(RichText::new(format!("Version {} gibt es schon.", self.version.trim())).color(theme::BAD_TEXT));
+                } else if !taken.is_empty() {
+                    let text = format!("Ein Entwurf {} liegt schon auf dem Server, Hochladen ersetzt ihn.", self.version.trim());
+                    ui.label(RichText::new(text).color(theme::WARN_TEXT));
+                }
             });
             ui.end_row();
             ui.label("Hinweise");
@@ -904,7 +960,7 @@ impl PublishApp {
             });
             ui.end_row();
         });
-        let ready = !self.version.trim().is_empty() && !self.channel.trim().is_empty();
+        let ready = !self.version.trim().is_empty() && !self.channel.trim().is_empty() && !blocked;
         ui.horizontal(|ui| {
             if ui.button("Zurück").clicked() {
                 self.step = Step::Check;
@@ -1102,6 +1158,8 @@ mod tests {
         let original = utf16("<e4mod>\n    <mod name=\"Auenburg+ V0.4.1 WIP\" author=\"hypax\"/>\n</e4mod>");
         fs::write(root.join("Sub/e4mod.info"), &original).unwrap();
         fs::write(root.join("Sub/a.txt"), "a").unwrap();
+        fs::create_dir_all(root.join("Sub/old")).unwrap();
+        fs::write(root.join("Sub/old/e4mod.info"), &original).unwrap();
 
         let mut cache = HashCache::load(root.join("cache.json"));
         let mut d = delta(&root.join("Sub"), &root.join("Base"), &mut cache, &|_, _| {}).unwrap();
@@ -1117,6 +1175,7 @@ mod tests {
         assert_ne!(up[0].2, before);
         assert_eq!(up[0].1, shipped.len() as u64);
         assert_eq!(d.sources.get("e4mod.info"), Some(&copy));
+        assert!(d.upload.contains(&("old/e4mod.info".to_string(), original.len() as u64, before.clone())), "a file with the old bytes still goes up");
         let entry = d.files.iter().find(|f| f.path == "e4mod.info").unwrap();
         assert_eq!((entry.sha256.as_str(), entry.size), (up[0].2.as_str(), up[0].1), "the manifest names the shipped bytes");
 
@@ -1158,8 +1217,16 @@ mod tests {
         ]});
         assert_eq!(server_channels(&releases, "AUBPlus"), [("Stabil".to_string(), true), ("Testing".to_string(), false)]);
         assert!(server_channels(&Value::Null, "AUBPlus").is_empty());
+        let releases = json!({ "channels": [
+            { "mod_id": "AUBPlus", "versions": [{ "version": "0.4.1", "status": "published" }, { "version": "0.4.3", "status": "withdrawn" }] },
+            { "mod_id": "AUBPlus", "versions": [{ "version": "0.4.4", "status": "draft" }] },
+            { "mod_id": "Other", "versions": [{ "version": "9.0", "status": "published" }] },
+        ]});
+        let all = mod_versions(&releases, "AUBPlus");
+        assert_eq!(all.len(), 3);
+        assert_eq!(next_version(all.iter().map(|(v, _)| v.as_str())).as_deref(), Some("0.4.5"), "a draft or withdrawn number is taken too");
         assert_eq!(zentrale_url("https://game.aublst.de/backend/adapter.php/v1"), "https://game.aublst.de/admin/#downloads");
-        assert_eq!(zentrale_url("http://localhost:8080/x/v1"), "https://localhost/admin/#downloads");
+        assert_eq!(zentrale_url("http://localhost:8080/x/v1"), "http://localhost:8080/admin/#downloads");
         assert_eq!(host_of("http://localhost:8080/backend"), "localhost");
         assert_eq!(Auth::Login("t".into()).header(), ("X-Hub-Login", "t"));
         assert_eq!(Auth::Key("k".into()).header(), ("X-Operator-Key", "k"));
