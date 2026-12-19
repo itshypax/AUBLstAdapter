@@ -579,6 +579,8 @@ pub struct Release {
     pub version: String,
     pub notes: String,
     pub published_at: String,
+    /// The other channel the version came out in, e.g. a Testing build Stabil skipped; empty for its own.
+    pub from: String,
 }
 
 impl Channel {
@@ -613,7 +615,13 @@ pub fn parse_catalog(v: &Value) -> Catalog {
     for m in v["mods"].as_array().into_iter().flatten() {
         for c in m["channels"].as_array().into_iter().flatten() {
             let ver = &c["version"];
-            let release = |v: &Value| Release { version: text(&v["version"]), notes: text(&v["notes"]), published_at: text(&v["published_at"]) };
+            let own = text(&c["name"]);
+            let release = |v: &Value| Release {
+                version: text(&v["version"]),
+                notes: text(&v["notes"]),
+                published_at: text(&v["published_at"]),
+                from: Some(text(&v["channel"])).filter(|from| !from.is_empty() && *from != own).unwrap_or_default(),
+            };
             let mut history: Vec<Release> = c["history"].as_array().into_iter().flatten().map(release).collect();
             // A server before 2026-11-29 only sends the current version's notes.
             if history.is_empty() {
@@ -997,14 +1005,17 @@ mod tests {
     fn a_channel_keeps_the_notes_of_recent_versions() {
         let v = json!({ "mods": [{ "mod_id": "SUB", "channels": [
             { "name": "Stabil", "version": { "version": "1.1", "folder": "Sub", "notes": "neu" },
-              "history": [{ "version": "1.1", "notes": "neu", "published_at": "2026-11-20 10:00:00" }, { "version": "1.0", "notes": "alt" }] },
+              "history": [{ "version": "1.1", "notes": "neu", "published_at": "2026-11-20 10:00:00", "channel": "Stabil" },
+                          { "version": "1.0.5", "notes": "Test", "channel": "Testing" }, { "version": "1.0", "notes": "alt" }] },
             { "name": "Alt", "version": { "version": "1.1", "folder": "Sub", "notes": "neu", "published_at": "2026-11-20 10:00:00" } },
         ]}] });
         let catalog = parse_catalog(&v);
         let notes = |c: &Channel| c.history.iter().map(|r| (r.version.clone(), r.notes.clone())).collect::<Vec<_>>();
-        assert_eq!(notes(&catalog.channels[0]), [("1.1".into(), "neu".into()), ("1.0".into(), "alt".into())]);
+        assert_eq!(notes(&catalog.channels[0]), [("1.1".into(), "neu".into()), ("1.0.5".into(), "Test".into()), ("1.0".into(), "alt".into())]);
+        let from: Vec<&str> = catalog.channels[0].history.iter().map(|r| r.from.as_str()).collect();
+        assert_eq!(from, ["", "Testing", ""], "only a build from another channel is marked");
         // An older server: only the current version, taken from its version block.
-        assert_eq!(catalog.channels[1].history, [Release { version: "1.1".into(), notes: "neu".into(), published_at: "2026-11-20 10:00:00".into() }]);
+        assert_eq!(catalog.channels[1].history, [Release { version: "1.1".into(), notes: "neu".into(), published_at: "2026-11-20 10:00:00".into(), from: String::new() }]);
     }
 
     #[test]

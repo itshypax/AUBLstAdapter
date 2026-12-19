@@ -1009,6 +1009,11 @@ impl AdapterApp {
         self.selected_channel()?.behind(&self.installed.as_ref()?.version)
     }
 
+    /// By number, not by place in the history: builds from other channels sit in between.
+    fn release_is_new(&self, release: &mods::Release) -> bool {
+        self.installed.as_ref().is_some_and(|i| update::newer(&release.version, &i.version))
+    }
+
     fn job_running(&self) -> bool {
         self.job.is_some()
     }
@@ -1325,7 +1330,6 @@ impl AdapterApp {
             ui.label(RichText::new("Keine Version gewählt.").color(theme::DIM));
             return;
         };
-        let fresh = self.versions_behind().unwrap_or(0);
         egui::ScrollArea::vertical().id_salt("notes").auto_shrink([false, true]).show(ui, |ui| {
             for (n, release) in channel.history.iter().enumerate() {
                 if n > 0 {
@@ -1337,7 +1341,10 @@ impl AdapterApp {
                     let date = german_date(&release.published_at).map(|d| format!(", {d}"));
                     let head = format!("{}{}", release.version, date.unwrap_or_default());
                     ui.label(RichText::new(head).family(theme::semibold()).color(theme::STRONG));
-                    if n < fresh {
+                    if !release.from.is_empty() {
+                        ui.label(RichText::new(&release.from).size(11.0).color(theme::DIM));
+                    }
+                    if self.release_is_new(release) {
                         ui.label(RichText::new("Neu").size(11.0).family(theme::bold()).color(theme::ACCENT));
                     }
                 });
@@ -1352,9 +1359,8 @@ impl AdapterApp {
 
     /// Submod and hub releases in one list, newest first.
     fn news(&self) -> Vec<News> {
-        let fresh = self.versions_behind().unwrap_or(0);
         let submod = self.selected_channel().map(|c| c.history).unwrap_or_default();
-        let mut list: Vec<News> = submod.into_iter().enumerate().map(|(n, r)| ("Auenburg+", r, n < fresh)).collect();
+        let mut list: Vec<News> = submod.into_iter().map(|r| (self.release_is_new(&r), r)).map(|(new, r)| ("Auenburg+", r, new)).collect();
         for r in self.hub_news.lock().unwrap().iter() {
             let newer = update::newer(&r.version, env!("CARGO_PKG_VERSION"));
             list.push(("Hub", r.clone(), newer));
@@ -1390,7 +1396,10 @@ impl AdapterApp {
                         let left = rect.left_top() + vec2(10.0, 6.0);
                         let version = painter.text(left, egui::Align2::LEFT_TOP, &n.1.version, egui::FontId::new(13.0, theme::semibold()), theme::STRONG);
                         let tag_color = if n.0 == "Hub" { theme::LINK } else { theme::ACCENT };
-                        let tag = painter.text(version.right_top() + vec2(7.0, 2.0), egui::Align2::LEFT_TOP, n.0, egui::FontId::proportional(10.5), tag_color);
+                        let mut tag = painter.text(version.right_top() + vec2(7.0, 2.0), egui::Align2::LEFT_TOP, n.0, egui::FontId::proportional(10.5), tag_color);
+                        if !n.1.from.is_empty() {
+                            tag = painter.text(tag.right_top() + vec2(7.0, 0.0), egui::Align2::LEFT_TOP, &n.1.from, egui::FontId::proportional(10.5), theme::DIM);
+                        }
                         if n.2 {
                             painter.text(tag.right_top() + vec2(7.0, 0.0), egui::Align2::LEFT_TOP, "Neu", egui::FontId::new(10.5, theme::bold()), theme::ACCENT);
                         }
@@ -1408,7 +1417,8 @@ impl AdapterApp {
             card(ui, &key(open), |ui| {
                 egui::ScrollArea::vertical().id_salt("news_body").auto_shrink([false, true]).show(ui, |ui| {
                     if let Some(date) = german_date(&open.1.published_at) {
-                        ui.label(RichText::new(format!("Version {}, {date}", open.1.version)).family(theme::semibold()).color(theme::STRONG));
+                        let from = Some(&open.1.from).filter(|f| !f.is_empty()).map(|f| format!(", aus {f}"));
+                        ui.label(RichText::new(format!("Version {}, {date}{}", open.1.version, from.unwrap_or_default())).family(theme::semibold()).color(theme::STRONG));
                     }
                     if open.1.notes.trim().is_empty() {
                         ui.label(RichText::new("Keine Hinweise zu dieser Version.").color(theme::DIM));

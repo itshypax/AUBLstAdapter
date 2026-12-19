@@ -116,6 +116,7 @@ pub fn history() -> Result<Vec<Release>, String> {
             version: text(&r["tag_name"]).trim_start_matches('v').to_string(),
             notes: changelog(r["body"].as_str().unwrap_or_default()),
             published_at: text(&r["published_at"]),
+            from: String::new(),
         })
         .collect())
 }
