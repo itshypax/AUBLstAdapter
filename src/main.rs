@@ -900,7 +900,7 @@ impl AdapterApp {
             }
             let open_crash = ui
                 .add_enabled(crashed_at.is_some(), egui::Button::new(with_icon(icon::WARN, "Letzter Absturz")))
-                .on_hover_text("Das Log des Spiels, das zuletzt abgestürzt ist.")
+                .on_hover_text("Das Log des Spiels, das zuletzt abgestürzt ist. Läuft eine Sitzung, geht es ohne Namen und IP-Adressen auch an die Leitstelle.")
                 .on_disabled_hover_text("Noch kein Absturz. Stürzt das Spiel ab, während der Hub offen ist, hebt er das Log auf.");
             if open_crash.clicked() {
                 shell_open(&crash.display().to_string());
@@ -921,6 +921,9 @@ impl AdapterApp {
         match std::fs::write(adapter::beside_exe(CRASH_LOG), &log) {
             Ok(()) => self.note(Level::Warn, "Das Spiel ist abgestürzt. Das Log liegt im Reiter Spiel unter Letzter Absturz."),
             Err(e) => self.fail(format!("Absturz-Log nicht gesichert: {e}")),
+        }
+        if let Some(session) = self.session.clone() {
+            std::thread::spawn(move || adapter::send_crash_log(&session, &log));
         }
     }
 

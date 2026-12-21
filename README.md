@@ -31,7 +31,9 @@ Beim Start schaut der Adapter, ob es auf GitHub ein neueres Release gibt, und l�
 
 Fehler stehen im Log des Fensters und in `error.log` neben der Exe.
 
-Solange eine Sitzung läuft, schickt der Adapter das Log des Fensters alle fünf Sekunden an den Server (`adapter_log`), dazu jedes Mal, ob das Spiel läuft, ob die Mod in einer Runde ist und seine Version. Daraus zeigt die Leitstelle in der Kopfzeile, ob Befehle gerade im Spiel ankommen können. Der Betreiber kann es dort 24 Stunden lang in der Betreiberansicht nachlesen. Vorher ersetzt der Adapter das Benutzerprofil in Pfaden (etwa `C:\Users\Name`) durch `~` und IP-Adressen durch `<IP>`. PIN, Spielernamen und die Zeilen aus der `logfile.txt` gehen nicht mit, abgelehnte Spieldaten stehen nur im `error.log`. Ist der Server nicht erreichbar, hält der Adapter bis zu 500 Einträge zurück und versucht es später noch einmal.
+Solange eine Sitzung läuft, schickt der Adapter das Log des Fensters alle fünf Sekunden an den Server (`adapter_log`), dazu jedes Mal, ob das Spiel läuft, ob die Mod in einer Runde ist und seine Version. Daraus zeigt die Leitstelle in der Kopfzeile, ob Befehle gerade im Spiel ankommen können. Der Betreiber kann es dort 24 Stunden lang in der Betreiberansicht nachlesen, nach einem Absturz des Spiels 14 Tage. Vorher ersetzt der Adapter das Benutzerprofil in Pfaden (etwa `C:\Users\Name`) durch `~` und IP-Adressen durch `<IP>`. PIN, Spielernamen und die Zeilen aus der `logfile.txt` gehen dabei nicht mit, abgelehnte Spieldaten stehen nur im `error.log`. Ist der Server nicht erreichbar, hält der Adapter bis zu 500 Einträge zurück und versucht es später noch einmal.
+
+Stürzt das Spiel ab, legt der Adapter dessen Log als `absturz-logfile.txt` neben die Exe. Läuft gerade eine Sitzung, schickt er außerdem die letzten 2 MB davon an den Server (`crash_log`), wo der Betreiber sie 14 Tage lang herunterladen kann. Benutzerprofile und IP-Adressen ersetzt er vorher wie oben, die Zeilen mit den Spielernamen lässt er weg.
 
 Wer bisher den C#-Adapter benutzt hat, muss nichts neu einstellen: Spielordner und Config liegen unter demselben Registry-Schlüssel (`HKCU\Software\EMLst`).
 

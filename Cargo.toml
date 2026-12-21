@@ -8,8 +8,10 @@ name = "AUBPlusHub"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+flate2 = "1.1.11"
 rfd = "0.18.0"
 ring = "0.17.14"
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
