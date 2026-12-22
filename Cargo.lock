@@ -373,8 +373,10 @@ dependencies = [
 name = "aublst-adapter"
 version = "2.10.0"
 dependencies = [
+ "base64",
  "chrono",
  "eframe",
+ "flate2",
  "rfd",
  "ring",
  "serde_json",

@@ -345,16 +345,18 @@ pub enum Api {
 const V2_MODS: [&str; 1] = ["AUBPlus"];
 
 /// api.php actions and their v1 paths, as in AUBLst's backend/adapter-api.yaml.
-const ROUTES: [(&str, &str); 5] = [
+const ROUTES: [(&str, &str); 6] = [
     ("session_create", "/sessions"),
     ("sync", "/session/sync"),
     ("commands_pending", "/session/commands"),
     ("commands_ack", "/session/commands/ack"),
     ("adapter_log", "/session/log"),
+    ("crash_log", "/session/crash"),
 ];
 
 /// The v2 paths. A sync goes out as a tick, see `Api::sync`.
-const ROUTES_V2: [(&str, &str); 2] = [("session_create", "/sessions"), ("tick", "/session/tick")];
+const ROUTES_V2: [(&str, &str); 3] =
+    [("session_create", "/sessions"), ("tick", "/session/tick"), ("crash_log", "/session/crash")];
 
 impl Api {
     /// Asks once per session. A server that can't tell stays on api.php, which every
@@ -1040,6 +1042,46 @@ fn send_log(s: &Session) {
     }
 }
 
+/// A crash shows at the end of the log; the server takes at most 3 MB.
+const CRASH_LOG_TAIL: usize = 2 * 1024 * 1024;
+
+/// The end of a crashed game's log as it may leave this machine: scrubbed like the
+/// window log, and without the line that lists the players' names.
+fn crash_log_text(log: &[u8]) -> String {
+    let mut tail = &log[log.len().saturating_sub(CRASH_LOG_TAIL)..];
+    if tail.len() < log.len() {
+        // Half a line could hide the start of a path or of the player list.
+        tail = tail.iter().position(|b| *b == b'\n').map_or(&[], |i| &tail[i + 1..]);
+    }
+    let mut out = String::new();
+    // Line by line, scrub searches from the start again after every path it finds.
+    for line in String::from_utf8_lossy(tail).lines().filter(|l| !l.contains(PLAYER_MARKER)) {
+        out.push_str(&scrub(line.trim_matches(['\0', '\r'])));
+        out.push('\n');
+    }
+    out
+}
+
+/// Sends the log of a crashed game to the operator's view. Tries again while the server
+/// is unreachable, until the session ends; the copy beside the exe stays either way.
+pub fn send_crash_log(s: &Session, log: &[u8]) {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let packed = gz.write_all(crash_log_text(log).as_bytes()).and_then(|()| gz.finish());
+    let packed = packed.expect("writing to a Vec can't fail");
+    let body = json!({
+        "time": chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+        "log": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, packed),
+    });
+    while !s.stopped() {
+        match s.api.call(&s.http, "crash_log", &s.token, Some(&body)) {
+            Ok(_) => return s.note(Level::Good, "Absturz-Log an die Leitstelle gesendet"),
+            // An AUBLst without `crash_log` ends up here too, nothing the player could do.
+            Err(e) if e.rejected => return log_error(&format!("Absturz-Log senden abgelehnt: {e}")),
+            Err(_) => s.pause(Duration::from_secs(30)),
+        }
+    }
+}
+
 /// Whether the game (Em4.exe or Em4Deluxe.exe) runs. A closed game leaves its log untouched, so the log alone can't
 /// tell that the round is over; only the next game's handshake would, and that one
 /// wipes whatever was delivered in between.
@@ -1697,6 +1739,33 @@ mod tests {
         assert_eq!(sh.outbox.len(), OUTBOX_LIMIT);
         sh.reset();
         assert!(sh.outbox.is_empty(), "nothing from before a session goes out");
+    }
+
+    #[test]
+    fn a_crash_log_leaves_without_names_paths_and_addresses() {
+        let log = b"first\r\nadvertising game info: players=\xff(1)hypax\xff(-1)\r\nC:\\Users\\Max\\x.v3o\r\nclient[1] from 10.0.0.7:58 connected\r\nlast";
+        assert_eq!(crash_log_text(log), "first\n~\\x.v3o\nclient[1] from <IP>:58 connected\nlast\n");
+
+        let mut long = b"C:\\Users\\Max".to_vec();
+        long.resize(CRASH_LOG_TAIL + 5, b'x');
+        long.extend_from_slice(b"\nend");
+        assert_eq!(crash_log_text(&long), "end\n", "the line cut in half goes");
+    }
+
+    #[test]
+    fn a_crash_log_is_sent_packed_and_a_refusal_ends_it() {
+        let (url, server) = serve(vec![("200 OK", r#"{"ok":true}"#), ("404 Not Found", r#"{"error":"Unknown action"}"#)]);
+        let s = session(&temp("crash.txt"), &url);
+        send_crash_log(&s, b"!GameLoop : 1 seconds\r\n");
+        send_crash_log(&s, b"x");
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /api.php?action=crash_log "));
+        let body: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let packed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body["log"].as_str().unwrap()).unwrap();
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(&packed[..]).read_to_string(&mut text).unwrap();
+        assert_eq!((text.as_str(), body["session_token"].as_str()), ("!GameLoop : 1 seconds\n", Some("tok")));
+        assert_eq!(log_texts(&s), ["Absturz-Log an die Leitstelle gesendet"], "a refusal stays out of the window");
     }
 
     #[test]
