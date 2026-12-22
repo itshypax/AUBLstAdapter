@@ -48,11 +48,13 @@ jobs:
           files: target/release/AUBPlusHub.exe
           body_path: release-notes.md
       # Posts to the news channel once the release is up; without the secret nothing is posted.
+      # "[no discord]" in the message of the tagged commit skips the post.
       - name: Discord
         if: env.DISCORD_WEBHOOK != ''
         shell: pwsh
         run: |
           $tag = '${{ github.ref_name }}'
+          if ((git log -1 --format=%B $tag | Out-String).Contains('[no discord]')) { 'Post skipped'; exit 0 }
           $log = Get-Content changelog.md -Raw -Encoding utf8
           if (-not $log) { $log = '' }
           if ($log.Length -gt 3900) { $log = $log.Substring(0, 3900) }
