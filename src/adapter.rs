@@ -689,23 +689,24 @@ pub fn read_new_lines(path: &Path, pos: &mut u64) -> io::Result<(Vec<String>, bo
 /// `truncate` is only for the handshake: that is the one moment the game starts
 /// reading at zero again. Truncating at any other time leaves the running game
 /// seeking past the end, and every later command is lost without an error.
+/// The new lines overwrite the old marker in a single write: without a marker the game
+/// reads on into foreign memory and loses its position for the rest of the round.
 pub fn write_sync_file(path: &Path, lines: &[String], truncate: bool) -> io::Result<()> {
     let mut last_error = None;
     // The game may hold the file for a moment while it reads.
     for _ in 0..50 {
         let result = (|| {
-            if truncate {
-                File::create(path)?;
-            } else {
-                trim_end_marker(path)?;
-            }
+            let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+            let start = if truncate { 0 } else { end_marker(&mut file)? };
             let mut out = String::new();
             for line in lines {
                 out.push_str(line);
                 out.push_str("\r\n");
             }
             out.push_str("+\r\n");
-            OpenOptions::new().create(true).append(true).open(path)?.write_all(out.as_bytes())
+            file.seek(SeekFrom::Start(start))?;
+            file.write_all(out.as_bytes())?;
+            if truncate { file.set_len(out.len() as u64) } else { Ok(()) }
         })();
         match result {
             Ok(()) => return Ok(()),
@@ -716,19 +717,15 @@ pub fn write_sync_file(path: &Path, lines: &[String], truncate: bool) -> io::Res
     Err(last_error.unwrap())
 }
 
-/// Cuts the trailing "+" line so new commands land exactly where the game stopped.
-/// Takes the marker with or without line breaks around it: the game reads in text
-/// mode and only looks at the "+", and a marker left in place blocks it for the round.
-fn trim_end_marker(path: &Path) -> io::Result<()> {
-    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
+/// Where the trailing "+" line starts, or the end of the file without one, so new
+/// commands land exactly where the game stopped. Takes the marker with or without line
+/// breaks around it: the game reads in text mode and only looks at the "+", and a
+/// marker left in place blocks it for the round.
+fn end_marker(file: &mut File) -> io::Result<u64> {
     let len = file.metadata()?.len();
     let window = len.min(4) as usize; // at most "\n+\r\n"
     if window == 0 {
-        return Ok(());
+        return Ok(len);
     }
     file.seek(SeekFrom::End(-(window as i64)))?;
     let mut tail = vec![0u8; window];
@@ -741,14 +738,14 @@ fn trim_end_marker(path: &Path) -> io::Result<()> {
         end -= 1;
     }
     if end == 0 || tail[end - 1] != b'+' {
-        return Ok(());
+        return Ok(len);
     }
     let marker_start = len - window as u64 + end as u64 - 1;
     // A data line ending in "+" is no marker.
     if marker_start > 0 && tail[end - 2] != b'\n' {
-        return Ok(());
+        return Ok(len);
     }
-    file.set_len(marker_start)
+    Ok(marker_start)
 }
 
 /// Empties the game log, keeping its last content in `logfile.prev.txt` so players
@@ -1379,6 +1376,27 @@ mod tests {
 
         write_sync_file(&p, &["42|x".into()], true).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "42|x\r\n+\r\n");
+    }
+
+    #[test]
+    fn sync_file_never_shows_without_its_end_marker() {
+        let p = temp("sync-race.txt");
+        write_sync_file(&p, &["42|x".into()], true).unwrap();
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut bare = 0;
+                while !done.load(Ordering::Relaxed) {
+                    bare += !std::fs::read(&p).unwrap().ends_with(b"+\r\n") as u32;
+                }
+                bare
+            });
+            for i in 0..400 {
+                write_sync_file(&p, &[format!("204|{i}|")], i % 100 == 99).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(reader.join().unwrap(), 0, "reads without the marker");
+        });
     }
 
     #[test]
