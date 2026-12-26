@@ -28,7 +28,13 @@ use theme::{icon, with_icon};
 // Same key and value names as the C# adapter, so a switch keeps the chosen paths.
 const REG_KEY: &str = r"Software\EMLst";
 const REG_GAME_DIR: &str = "SelectedFolderPath";
-const REG_CONFIG: &str = "SelectedConfigPath";
+/// Not the C# adapter's name, see `REG_EMLST_CONFIG`.
+const REG_CONFIG: &str = "HubConfigPath";
+/// AUBMP's own EmLst.exe keeps its config here. The hub used to write it too, which pointed
+/// EmLst at the submod's config, so it is only read to take over a player's old choice.
+const REG_EMLST_CONFIG: &str = "SelectedConfigPath";
+/// The submod's mod ids, today's and the one before its renaming.
+const SUBMOD_IDS: [&str; 2] = ["AUBPlus", "AUBMP_Hypax_Submod"];
 const REG_MOD_CODES: &str = "ModAccessCodes";
 const REG_MOD_CHANNEL: &str = "ModChannel";
 const REG_NEWS_SEEN: &str = "NewsSeen";
@@ -91,6 +97,25 @@ fn plain(v: &Value) -> String {
 
 fn config_mod_id(path: &Path) -> Option<String> {
     load_config(path).ok().map(|c| plain(&c.mod_id))
+}
+
+/// AUBMP's config, when EmLst.exe was left with the submod's.
+fn emlst_config(current: &Path, mods: &Path) -> Option<PathBuf> {
+    let submod = config_mod_id(current).is_some_and(|id| SUBMOD_IDS.contains(&id.as_str()));
+    submod.then(|| setup::config_of_mod(mods, "AUBMP", config_mod_id)).flatten()
+}
+
+/// The sync files of every other mod with a config, each once.
+fn other_syncs(game_dir: &Path, own: &Path) -> Vec<PathBuf> {
+    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (_, config) in setup::mod_configs(&game_dir.join("Mods"), |_| true, &config_mod_id) {
+        let file = load_config(&config).ok().and_then(|c| c.raw["sync_path"].as_str().map(|p| game_dir.join(p)));
+        if let Some(file) = file.filter(|f| norm(f) != norm(own) && files.iter().all(|o| norm(o) != norm(f))) {
+            files.push(file);
+        }
+    }
+    files
 }
 
 /// "7f3c9a1e5b2d4c86" as "7f3c 9a1e 5b2d 4c86", easier to read out and compare.
@@ -216,7 +241,7 @@ impl AdapterApp {
             token: String::new(),
             game_dir: read_setting(REG_GAME_DIR, DEFAULT_GAME_DIR),
             game_dir_state: Pick::Missing,
-            config_path: read_setting(REG_CONFIG, "config.cfg"),
+            config_path: read_setting(REG_CONFIG, &read_setting(REG_EMLST_CONFIG, "config.cfg")),
             config: None,
             config_state: Pick::Missing,
             session: None,
@@ -267,9 +292,23 @@ impl AdapterApp {
         app.check_game_dir();
         app.reload_config();
         app.auto_setup();
+        app.leave_emlst_config();
         app.check_updates();
         app.update_auto = true;
         app
+    }
+
+    /// Once, on the first start with a setting of the hub's own: later EmLst.exe's config is
+    /// the player's choice.
+    fn leave_emlst_config(&self) {
+        if !read_setting(REG_CONFIG, "").is_empty() || self.config.is_none() {
+            return;
+        }
+        write_setting(REG_CONFIG, &self.config_path);
+        let current = read_setting(REG_EMLST_CONFIG, "");
+        if let Some(file) = emlst_config(Path::new(&current), &Path::new(&self.game_dir).join("Mods")) {
+            write_setting(REG_EMLST_CONFIG, &file.display().to_string());
+        }
     }
 
     /// Asks GitHub for a new hub and the mod server for new submod versions.
@@ -405,7 +444,7 @@ impl AdapterApp {
 
     // shortcut: runs on the UI thread, the window freezes for up to the 10 s timeout
     // when the server hangs. Move it to a thread if that turns out to happen.
-    fn request_token(&mut self) {
+    fn request_token(&mut self, resume: Option<adapter::Resume>) {
         let Some(config) = &self.config else { return };
         let mut body = config.raw["request_data"].clone();
         if !body.is_object() {
@@ -419,7 +458,7 @@ impl AdapterApp {
             Ok(res) => match res["session_token"].as_str() {
                 Some(token) => {
                     self.token = token.to_string();
-                    self.start(api);
+                    self.start(api, resume);
                 }
                 None => self.fail(format!("Kein Code erhalten: {res}")),
             },
@@ -427,15 +466,18 @@ impl AdapterApp {
         }
     }
 
-    fn start(&mut self, api: Api) {
+    fn start(&mut self, api: Api, resume: Option<adapter::Resume>) {
         let Some(config) = &self.config else { return };
         self.shared.lock().unwrap().reset();
         *self.sync.lock().unwrap() = false;
         let game_dir = PathBuf::from(&self.game_dir);
         let sync_name = config.raw["sync_path"].as_str().unwrap_or(DEFAULT_SYNC_FILE);
+        let sync_file = game_dir.join(sync_name);
         let session = Session {
             api,
-            sync_file: game_dir.join(sync_name),
+            other_syncs: other_syncs(&game_dir, &sync_file),
+            sync_file,
+            resume,
             game_dir,
             token: self.token.clone(),
             mod_id: plain(&config.mod_id),
@@ -453,14 +495,8 @@ impl AdapterApp {
                 self.fail(format!("Startdaten senden fehlgeschlagen: {e}"));
             }
         }
-        // Only a missing sync file shows in the log which mod runs, so another mod's
-        // file left from an earlier round would hide it.
-        let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
-        for (_, other) in setup::mod_configs(&session.game_dir.join("Mods"), |_| true, &config_mod_id) {
-            let other = load_config(&other).ok().and_then(|c| c.raw["sync_path"].as_str().map(|p| session.game_dir.join(p)));
-            if let Some(file) = other.filter(|f| norm(f) != norm(&session.sync_file)) {
-                let _ = std::fs::remove_file(file);
-            }
+        if session.resume.is_some() {
+            session.set_round(true);
         }
         if let Err(e) = session.write_sync(&[], false) {
             self.fail(format!("Sync-Datei {}: {e}", session.sync_file.display()));
@@ -479,8 +515,8 @@ impl AdapterApp {
     }
 
     /// The game runs another mod than the config's. The server fixes a session's mod and
-    /// each config has its own sync file, so that mod's config needs a new code; the
-    /// round's handshake is answered again into its sync file.
+    /// each config has its own sync file, so that mod's config needs a new code. The round
+    /// itself goes on: its handshake was in that mod's sync file already.
     fn poll_wrong_mod(&mut self) {
         let Some(wrong) = self.shared.lock().unwrap().wrong_mod.take() else { return };
         let Some((old, server)) = self.config.as_ref().map(|c| (plain(&c.mod_id), c.api.clone())) else { return };
@@ -497,15 +533,16 @@ impl AdapterApp {
             c.api = server;
         }
         self.disconnect();
-        self.request_token();
-        let Some(session) = &self.session else { return };
-        let answered = wrong.handshake.as_deref().map_or(Ok(()), |h| session.handshake(h));
-        match answered {
-            Ok(()) => self.note(
-                Level::Good,
-                &format!("Im Spiel läuft {running}, die Config gehörte zu {old}. Config umgestellt, neuer Code: {}", self.token),
-            ),
-            Err(e) => self.fail(format!("Sync-Datei: {e}")),
+        let late = wrong.resume.is_none();
+        self.request_token(wrong.resume);
+        if self.session.is_none() {
+            return;
+        }
+        let switched = format!("Im Spiel läuft {running}, die Config gehörte zu {old}. Config umgestellt, neuer Code: {}", self.token);
+        if late {
+            self.note(Level::Warn, &format!("{switched}. Bitte die Runde neu starten, die Mod sucht die Leitstelle nur beim Rundenstart."));
+        } else {
+            self.note(Level::Good, &switched);
         }
     }
 
@@ -1480,7 +1517,7 @@ impl AdapterApp {
                     if ui.add_enabled(self.ready(), button).on_disabled_hover_text(hover).clicked() {
                         // the .cfg may have changed since the hub started; poll_wrong_mod skips this to keep its server
                         self.reload_config();
-                        self.request_token();
+                        self.request_token(None);
                     }
                 }
                 ui.add_enabled(
@@ -2036,4 +2073,36 @@ fn main() -> eframe::Result {
             Ok(Box::new(AdapterApp::new(&cc.egui_ctx)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aubmp_keeps_its_own_config_and_sync_file_beside_the_submod() {
+        let game = std::env::temp_dir().join(format!("aublst-both-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        let mods = game.join("Mods");
+        let put = |folder: &str, id: &str| {
+            let file = mods.join(folder).join(r"4_LST\AUBMP.cfg");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let config = format!(r#"{{"server_path":"https://x/api.php","mod_id":"{id}","sync_path":"mods/{id}/LST.sync"}}"#);
+            std::fs::write(&file, config).unwrap();
+            file
+        };
+        let (aubmp, submod, wip) = (put("AUBMP", "AUBMP"), put("AUBPlus", "AUBPlus"), put("AUBPlus WIP", "AUBPlus"));
+        let other = put("Other", "Other");
+
+        assert_eq!(emlst_config(&submod, &mods), Some(aubmp.clone()));
+        assert_eq!(emlst_config(&wip, &mods), Some(aubmp.clone()));
+        assert_eq!(emlst_config(&aubmp, &mods), None);
+        assert_eq!(emlst_config(&other, &mods), None, "the player's own choice");
+
+        let sync = |id: &str| game.join(format!("mods/{id}/LST.sync"));
+        let mut others = other_syncs(&game, &game.join(r"Mods\aubplus\LST.sync"));
+        others.sort();
+        assert_eq!(others, [sync("AUBMP"), sync("Other")]);
+        std::fs::remove_dir_all(&game).unwrap();
+    }
 }
