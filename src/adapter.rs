@@ -140,8 +140,10 @@ pub struct Shared {
     pub outbox: VecDeque<Value>,
     /// The mod's last feature line and when it came.
     pub game_features: Option<(Value, Instant)>,
-    /// The round's handshake, to answer again when the window switches configs.
+    /// The round's handshake; its length tells which mod's sync file the game read.
     pub handshake: Option<String>,
+    /// Where in the game log the lines being taken start.
+    pub log_from: u64,
     /// The game runs another mod than the config's; the window switches over.
     pub wrong_mod: Option<WrongMod>,
     /// Set with the first `wrong_mod`, so a mod without a config is reported once.
@@ -152,12 +154,38 @@ pub struct Shared {
 pub struct WrongMod {
     /// The folder under Mods whose sync file the game asked for.
     pub running: String,
-    pub handshake: Option<String>,
+    /// None when that file was missing: a mod looks for it once per round, so the round
+    /// goes on without dispatch.
+    pub resume: Option<Resume>,
 }
 
-/// Each mod reads its own sync file and logs this while the file is missing. The hub
-/// writes only the config's, so the line names a mod that runs without its config.
+/// Lets the running mod's own session take over a round that already has its handshake.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Resume {
+    pub log_from: u64,
+    /// The game names them in the lobby, before the round.
+    pub players: Map<String, Value>,
+}
+
+/// Each mod reads its own sync file and logs this when the file is missing. The hub
+/// writes one for every config it finds, so the line names a mod without a config.
 const MISSING_SYNC: &str = "!LSTsync : File is NULL - does ";
+
+/// Every mod logs this after reading the handshake, followed by its position in the file.
+const HANDSHAKE_READ: &str = "! ~~ Post fseek buffer 42, 128, ";
+
+/// The handshake for the `nth` sync file, 0 being the session's. The extra separators mean
+/// nothing to a mod but move the position it logs, which tells the files apart.
+fn handshake_line(text: &str, nth: usize) -> String {
+    format!("42|{text}{}", "|".repeat(nth))
+}
+
+/// Which file the game read the handshake from, counted as in `handshake_line`.
+fn handshake_read(line: &str, text: &str) -> Option<usize> {
+    let pos: usize = line.strip_prefix(HANDSHAKE_READ)?.split(' ').next()?.parse().ok()?;
+    // Text mode: the line break counts as one.
+    pos.checked_sub(handshake_line(text, 0).len() + 1)
+}
 
 /// The mod folder the game runs, when the sync file it misses isn't the session's.
 fn foreign_mod(line: &str, game_dir: &Path, sync_file: &Path) -> Option<String> {
@@ -207,6 +235,10 @@ pub struct Session {
     pub api: Api,
     pub game_dir: PathBuf,
     pub sync_file: PathBuf,
+    /// The sync files of the other installed mods. They get the handshake as well: which mod
+    /// runs shows only once it has read its file, and it reads for the handshake just once.
+    pub other_syncs: Vec<PathBuf>,
+    pub resume: Option<Resume>,
     pub token: String,
     pub mod_id: String,
     pub http: ureq::Agent,
@@ -258,7 +290,7 @@ impl Session {
         *self.sync.lock().unwrap()
     }
 
-    fn set_round(&self, active: bool) {
+    pub fn set_round(&self, active: bool) {
         let mut round = self.sync.lock().unwrap();
         if *round != active {
             *round = active;
@@ -269,10 +301,21 @@ impl Session {
     /// Answers the game's handshake. From here on the game reads the sync file from the start.
     pub fn handshake(&self, text: &str) -> io::Result<()> {
         let mut active = self.sync.lock().unwrap();
-        write_sync_file(&self.sync_file, &[format!("42|{text}")], true)?;
+        write_sync_file(&self.sync_file, &[handshake_line(text, 0)], true)?;
+        for (i, file) in self.other_syncs.iter().enumerate() {
+            if let Err(e) = write_sync_file(file, &[handshake_line(text, i + 1)], true) {
+                self.fail(format!("Sync-Datei {}: {e}", file.display()));
+            }
+        }
         *active = true;
         self.update(|sh| sh.round_since = Some(now()));
         Ok(())
+    }
+
+    /// The mod folder whose sync file the game took the handshake from, unless it's the session's.
+    fn read_elsewhere(&self, line: &str) -> Option<String> {
+        let nth = handshake_read(line, self.shared.lock().unwrap().handshake.as_deref()?)?;
+        crate::setup::mod_folder(self.other_syncs.get(nth.checked_sub(1)?)?)
     }
 
     /// Writes commands only while a round is running. Ok(false) means nothing was
@@ -766,11 +809,13 @@ pub fn last_game_log(game_dir: &Path) -> Option<PathBuf> {
 /// Follows the game log and forwards what the mod reports, once per second.
 pub fn run_log_monitor(s: Session) {
     let log = s.game_dir.join(LOG_FILE);
-    if let Err(e) = empty_log(&log) {
+    let (mut pos, mut batch) = (0, Batch::default());
+    if let Some(resume) = &s.resume {
+        pos = resume.log_from;
+        batch.players = resume.players.clone();
+    } else if let Err(e) = empty_log(&log) {
         s.fail(format!("Logdatei {} lässt sich nicht leeren: {e}", log.display()));
     }
-    let mut pos = 0;
-    let mut batch = Batch::default();
     // Set after the game restarted: until its handshake, commands would be wiped.
     // At adapter start this is unknown, so a game already in its round (it sends
     // data without a new handshake) opens the sync file as well.
@@ -797,9 +842,17 @@ pub fn run_log_monitor(s: Session) {
         }
         was_running = running;
 
+        let from = pos;
         match read_new_lines(&log, &mut pos) {
-            Ok((lines, restarted)) => take_lines(&s, &mut batch, &lines, restarted, &mut awaiting_handshake),
+            Ok((lines, restarted)) => {
+                s.update(|sh| sh.log_from = if restarted { 0 } else { from });
+                take_lines(&s, &mut batch, &lines, restarted, &mut awaiting_handshake);
+            }
             Err(e) => s.fail(format!("Logdatei {}: {e}", log.display())),
+        }
+        // The round belongs to another mod: its data must not reach this session.
+        if s.stopped() {
+            break;
         }
         if matches!(s.api, Api::V2(_)) {
             tick(&s, &mut batch, &mut ticker, &mut sending);
@@ -959,10 +1012,16 @@ fn take_lines(s: &Session, batch: &mut Batch, lines: &[String], restarted: bool,
         if let Some(running) = foreign_mod(line, &s.game_dir, &s.sync_file) {
             s.update(|sh| {
                 if !std::mem::replace(&mut sh.mod_checked, true) {
-                    sh.wrong_mod = Some(WrongMod { running, handshake: sh.handshake.clone() });
+                    sh.wrong_mod = Some(WrongMod { running, resume: None });
                 }
             });
             continue;
+        }
+        if let Some(running) = s.read_elsewhere(line) {
+            let players = batch.players.clone();
+            s.update(|sh| sh.wrong_mod = Some(WrongMod { running, resume: Some(Resume { log_from: sh.log_from, players }) }));
+            s.stop.store(true, Ordering::Relaxed);
+            return;
         }
         if let Some(handshake) = handshake {
             s.update(|sh| sh.handshake = Some(handshake.clone()));
@@ -1432,6 +1491,8 @@ mod tests {
             api: Api::Legacy(api.into()),
             game_dir: PathBuf::new(),
             sync_file: sync_file.into(),
+            other_syncs: Vec::new(),
+            resume: None,
             token: "tok".into(),
             mod_id: String::new(),
             http: agent(),
@@ -1687,12 +1748,90 @@ mod tests {
 
         let lines = ["!LSTcmd::i7".to_string(), missing("Mods/AUBMP Hypax Submod/LST.sync"), missing("Mods/AUBMP Hypax Submod/LST.sync")];
         take_lines(&s, &mut Batch::default(), &lines, false, &mut true);
-        assert_eq!(wrong(&s), Some(WrongMod { running: "AUBMP Hypax Submod".into(), handshake: Some("7".into()) }));
+        assert_eq!(wrong(&s), Some(WrongMod { running: "AUBMP Hypax Submod".into(), resume: None }));
         take_lines(&s, &mut Batch::default(), &[missing("Mods/AUBMP Hypax Submod/LST.sync")], false, &mut false);
         assert_eq!(wrong(&s), None, "the game logs it every loop, the window hears it once");
 
         assert_eq!(foreign_mod(&missing("input.txt"), &game, &s.sync_file), None);
         assert_eq!(foreign_mod("LSTsync : irgendwas", &game, &s.sync_file), None);
+        std::fs::remove_dir_all(&game).unwrap();
+    }
+
+    /// What a mod does with its sync file at the start of a round, AUBMP's script included:
+    /// one look, then dispatch mode is on or off for the whole round. Returns its log line.
+    fn mod_reads(sync_file: &Path, session_id: &str) -> Option<String> {
+        let text = std::fs::read_to_string(sync_file).ok()?.replace("\r\n", "\n");
+        let line = text.split_inclusive('\n').next()?;
+        let mut fields = line.split('|').filter(|f| !f.is_empty());
+        let fits = fields.next() == Some("42") && fields.next().map(str::trim) == Some(session_id);
+        fits.then(|| format!("! ~~ Post fseek buffer 42, 128, {} ~~ ", line.len()))
+    }
+
+    #[test]
+    fn dispatch_starts_in_aubmp_while_the_config_is_aubplus_and_the_other_way_round() {
+        let game = temp("both_mods");
+        let _ = std::fs::remove_dir_all(&game);
+        let sync = |name: &str| game.join("mods").join(name).join("LST.sync");
+        for name in ["AUBMP", "AUBPlus", "Other"] {
+            std::fs::create_dir_all(sync(name).parent().unwrap()).unwrap();
+        }
+        for (own, others, running) in [("AUBPlus", ["AUBMP", "Other"], "AUBMP"), ("AUBMP", ["Other", "AUBPlus"], "AUBPlus")] {
+            let mut s = session(&sync(own), "");
+            s.game_dir = game.clone();
+            s.other_syncs = others.map(sync).to_vec();
+            s.update(|sh| sh.log_from = 40);
+            let mut batch = Batch::default();
+            let lobby = [format!("{PLAYER_MARKER}hypax"), "!LSTcmd::i17074".into()];
+            take_lines(&s, &mut batch, &lobby, false, &mut true);
+            assert_eq!(std::fs::read_to_string(sync(own)).unwrap(), "42|17074\r\n+\r\n", "the config's file stays as it always was");
+
+            // Its own mod runs: nothing to switch.
+            take_lines(&s, &mut batch, &[mod_reads(&sync(own), "17074").unwrap()], false, &mut false);
+            assert_eq!(s.shared.lock().unwrap().wrong_mod, None);
+            assert!(!s.stopped());
+
+            let read = mod_reads(&sync(running), "17074").expect("dispatch mode starts");
+            let vehicle = r#"!LSTcmd::v{"game_vehicle_id":"1_ELW_1","status":2}"#.to_string();
+            take_lines(&s, &mut batch, &[read, vehicle], false, &mut false);
+            let players = batch.players.clone();
+            assert_eq!(players["0"], "hypax");
+            let resume = Some(Resume { log_from: 40, players });
+            assert_eq!(s.shared.lock().unwrap().wrong_mod, Some(WrongMod { running: running.into(), resume }));
+            assert!(s.stopped() && !batch.has_data(), "the other mod's data doesn't go to this session");
+        }
+        std::fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[test]
+    fn a_resumed_round_keeps_the_log_and_the_sync_file() {
+        let game = temp("resumed");
+        let _ = std::fs::remove_dir_all(&game);
+        std::fs::create_dir_all(&game).unwrap();
+        let read = "! ~~ Post fseek buffer 42, 128, 10 ~~ \n";
+        let log = format!("!LSTcmd::i17074\n{read}!LSTcmd::v{{\"game_vehicle_id\":\"1_ELW_1\",\"status\":2}}\n");
+        std::fs::write(game.join(LOG_FILE), &log).unwrap();
+        let sync_file = game.join("LST.sync");
+        std::fs::write(&sync_file, "42|17074|\r\n+\r\n").unwrap();
+
+        let (url, server) = serve(vec![("200 OK", r#"{"ok":true}"#)]);
+        let mut s = session(&sync_file, &url);
+        s.game_dir = game.clone();
+        s.resume = Some(Resume { log_from: 16, players: Map::from_iter([("0".to_string(), json!("hypax"))]) });
+        s.set_round(true);
+        s.write_sync(&[], false).unwrap();
+        let monitor = thread::spawn({
+            let s = s.clone();
+            move || run_log_monitor(s)
+        });
+        let request = server.join().unwrap().remove(0);
+        s.stop.store(true, Ordering::Relaxed);
+        monitor.join().unwrap();
+        let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["vehicles"][0]["game_vehicle_id"], "1_ELW_1");
+        assert_eq!(body["players"]["0"], "hypax");
+        assert_eq!(std::fs::read_to_string(game.join(LOG_FILE)).unwrap(), log);
+        s.write_sync(&["204|1_ELW_1|".into()], false).unwrap();
+        assert_eq!(std::fs::read_to_string(&sync_file).unwrap(), "42|17074|\r\n204|1_ELW_1|\r\n+\r\n", "the game goes on reading at 10");
         std::fs::remove_dir_all(&game).unwrap();
     }
 
